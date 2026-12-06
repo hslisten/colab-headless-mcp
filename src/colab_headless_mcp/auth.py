@@ -207,7 +207,6 @@ class TokenManager:
 
 
 def capture_oauth_callback(
-    state_nonce: str,
     *,
     timeout_s: float = 300.0,
 ) -> tuple[http.server.HTTPServer, threading.Event, dict[str, str]]:
@@ -282,7 +281,7 @@ def run_pkce_login(
 
     verifier, challenge = pkce_pair()
     state_nonce = secrets.token_urlsafe(24)
-    server, ready_event, captured = capture_oauth_callback(state_nonce, timeout_s=timeout_s)
+    server, ready_event, captured = capture_oauth_callback(timeout_s=timeout_s)
     port = server.server_address[1]
     redirect_uri = f"http://127.0.0.1:{port}/"
 
@@ -312,6 +311,8 @@ def run_pkce_login(
             ).strip()
             parsed = urllib.parse.urlparse(pasted)
             params = urllib.parse.parse_qs(parsed.query)
+            if "error" in params:
+                raise RuntimeError(f"OAuth failed: {params['error'][0]}")
             if params.get("state", [""])[0] != state_nonce:
                 raise RuntimeError("OAuth state mismatch")
             code = params.get("code", [""])[0]

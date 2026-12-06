@@ -96,7 +96,7 @@ colab-headless-mcp auth --set-project <YOUR_GCP_PROJECT_ID>
 
 ### Claude Code / Cursor / Windsurf / Antigravity / Codex
 
-Add `colab-headless-mcp` to your MCP configuration:
+Add `colab-headless-mcp` to your MCP configuration (either installed globally or zero-install via `uvx`):
 
 ```json
 {
@@ -107,6 +107,24 @@ Add `colab-headless-mcp` to your MCP configuration:
       "env": {
         "COLAB_MCP_ALLOWED_ENV": "HF_TOKEN,WANDB_API_KEY"
       }
+    }
+  }
+}
+```
+
+Or zero-install with `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "colab": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/hslisten/colab-headless-mcp.git",
+        "colab-headless-mcp",
+        "serve"
+      ]
     }
   }
 }

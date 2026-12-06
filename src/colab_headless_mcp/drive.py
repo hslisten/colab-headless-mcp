@@ -6,11 +6,24 @@ import configparser
 import json
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from colab_headless_mcp.config import redact_secrets
 
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+@dataclass(frozen=True)
+class EphemeralDriveConfig:
+    """Short-lived, refresh-token-free Google Drive configuration for Colab RAM."""
+
+    remote: str
+    sanitized_token: str
+    scope: str
+    raw_access_token: str
+    team_drive: str = ""
+    root_folder_id: str = ""
 
 
 def validate_remote_name(remote: str) -> str:
@@ -23,18 +36,40 @@ def validate_remote_name(remote: str) -> str:
     return cleaned
 
 
+def resolve_rclone_conf(preferred: Path) -> Path:
+    """Return `preferred` if present, otherwise ask local `rclone config file`."""
+    if preferred.is_file():
+        return preferred
+    try:
+        proc = subprocess.run(
+            ["rclone", "config", "file"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return preferred
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if lines:
+        discovered = Path(lines[-1]).expanduser()
+        if discovered.is_file():
+            return discovered
+    return preferred
+
+
 def mint_ephemeral_rclone_token(
     remote: str,
     rclone_conf_file: Path,
-) -> tuple[str, str, str]:
+) -> EphemeralDriveConfig:
     """Refresh local rclone credentials and extract ONLY the short-lived `access_token`.
 
-    Returns `(sanitized_token_json, scope, raw_access_token)`. The `refresh_token` and
-    `client_secret` never leave the local machine.
+    The `refresh_token` and `client_secret` never leave the local machine.
     """
     safe_remote = validate_remote_name(remote)
-    if not rclone_conf_file.is_file():
-        raise FileNotFoundError(f"Local rclone config not found at {rclone_conf_file}")
+    conf_path = resolve_rclone_conf(rclone_conf_file)
+    if not conf_path.is_file():
+        raise FileNotFoundError(f"Local rclone config not found at {conf_path}")
 
     try:
         subprocess.run(
@@ -49,9 +84,9 @@ def mint_ephemeral_rclone_token(
         raise RuntimeError(f"Local rclone refresh failed for '{safe_remote}:': {detail}") from exc
 
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read(rclone_conf_file, encoding="utf-8")
+    parser.read(conf_path, encoding="utf-8")
     if safe_remote not in parser:
-        raise KeyError(f"Remote [{safe_remote}] not found in {rclone_conf_file}")
+        raise KeyError(f"Remote [{safe_remote}] not found in {conf_path}")
 
     section = parser[safe_remote]
     raw_token = json.loads(section.get("token", "{}"))
@@ -67,17 +102,41 @@ def mint_ephemeral_rclone_token(
         }
     )
     scope = section.get("scope", "drive").strip() or "drive"
-    return sanitized_token, scope, access_token
+    team_drive = section.get("team_drive", "").strip()
+    root_folder_id = section.get("root_folder_id", "").strip()
+    return EphemeralDriveConfig(
+        remote=safe_remote,
+        sanitized_token=sanitized_token,
+        scope=scope,
+        raw_access_token=access_token,
+        team_drive=team_drive,
+        root_folder_id=root_folder_id,
+    )
 
 
-def build_drive_bootstrap_code(remote: str, sanitized_token: str, scope: str) -> str:
+def build_drive_bootstrap_code(
+    remote: str,
+    sanitized_token: str,
+    scope: str,
+    *,
+    team_drive: str = "",
+    root_folder_id: str = "",
+) -> str:
     """Generate safe Colab kernel code to install SHA256-verified rclone and set RAM env vars."""
     safe_remote = validate_remote_name(remote)
     env_prefix = safe_remote.upper().replace("-", "_")
     type_key = f"RCLONE_CONFIG_{env_prefix}_TYPE"
     scope_key = f"RCLONE_CONFIG_{env_prefix}_SCOPE"
     token_key = f"RCLONE_CONFIG_{env_prefix}_TOKEN"
+    team_drive_key = f"RCLONE_CONFIG_{env_prefix}_TEAM_DRIVE"
+    root_folder_key = f"RCLONE_CONFIG_{env_prefix}_ROOT_FOLDER_ID"
     remote_target = f"{safe_remote}:"
+
+    extra_env_lines = ""
+    if team_drive:
+        extra_env_lines += f"os.environ[{team_drive_key!r}] = {team_drive!r}\n"
+    if root_folder_id:
+        extra_env_lines += f"os.environ[{root_folder_key!r}] = {root_folder_id!r}\n"
 
     return (
         "import hashlib, io, os, shutil, subprocess, urllib.request, zipfile\n"
@@ -86,10 +145,15 @@ def build_drive_bootstrap_code(remote: str, sanitized_token: str, scope: str) ->
         "    if shutil.which('rclone') is not None:\n"
         "        return\n"
         "    _hdr = {'User-Agent': 'colab-headless-mcp/0.1'}\n"
-        "    _zip_name = 'rclone-current-linux-amd64.zip'\n"
         "    try:\n"
+        "        _ver_req = urllib.request.Request(\n"
+        "            'https://downloads.rclone.org/version.txt', headers=_hdr\n"
+        "        )\n"
+        "        _ver = urllib.request.urlopen(_ver_req, timeout=20).read().decode('utf-8')\n"
+        "        _ver = _ver.strip().split()[-1]\n"
+        "        _zip_name = f'rclone-{_ver}-linux-amd64.zip'\n"
         "        _sums_req = urllib.request.Request(\n"
-        "            'https://downloads.rclone.org/SHA256SUMS', headers=_hdr\n"
+        "            f'https://downloads.rclone.org/{_ver}/SHA256SUMS', headers=_hdr\n"
         "        )\n"
         "        _sums_raw = urllib.request.urlopen(_sums_req, timeout=30).read()\n"
         "        _sums_text = _sums_raw.decode('utf-8')\n"
@@ -102,7 +166,7 @@ def build_drive_bootstrap_code(remote: str, sanitized_token: str, scope: str) ->
         "        if not _expected:\n"
         "            raise ValueError('rclone SHA256SUMS entry not found')\n"
         "        _zip_req = urllib.request.Request(\n"
-        "            f'https://downloads.rclone.org/{_zip_name}', headers=_hdr\n"
+        "            f'https://downloads.rclone.org/{_ver}/{_zip_name}', headers=_hdr\n"
         "        )\n"
         "        _raw = urllib.request.urlopen(_zip_req, timeout=60).read()\n"
         "        _actual = hashlib.sha256(_raw).hexdigest().lower()\n"
@@ -123,6 +187,7 @@ def build_drive_bootstrap_code(remote: str, sanitized_token: str, scope: str) ->
         f"os.environ[{type_key!r}] = 'drive'\n"
         f"os.environ[{scope_key!r}] = {scope!r}\n"
         f"os.environ[{token_key!r}] = {sanitized_token!r}\n"
+        f"{extra_env_lines}"
         f"_check = subprocess.run(['rclone', 'about', {remote_target!r}], "
         "capture_output=True, text=True, check=True, timeout=30)\n"
         "print(_check.stdout.strip())\n"

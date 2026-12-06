@@ -125,7 +125,14 @@ class ColabService:
         cached_session = entry.get("session")
         cached_spec = entry.get("spec")
 
-        if cached_rt and (spec in ("auto", cached_spec)) and self._runtime_alive(cached_rt):
+        if cached_rt and self._runtime_alive(cached_rt):
+            if spec not in ("auto", cached_spec):
+                raise ValueError(
+                    f"Slot {slot_key!r} already holds active runtime {cached_rt} "
+                    f"(spec={cached_spec!r}), cannot switch to {spec!r} in place without "
+                    "orphaning the running VM. Pass spec='auto', delete the slot first, "
+                    "or choose a different slot."
+                )
             if cached_session and not new_session:
                 def _touch(current: dict[str, Any]) -> None:
                     cur_slots = current.setdefault("slots", {})
@@ -249,6 +256,13 @@ class ColabService:
                 raise RuntimeError(redact_secrets(message, redact_values)) from exc
 
             structured = res.get("structured") or {}
+            if res["is_error"] and not structured:
+                err_text = res.get("text", "")
+                if any(
+                    marker in err_text.lower()
+                    for marker in ("timed out", "timeout", "504", "deadline", "reset")
+                ) and attempt + 1 < continuations:
+                    continue
             if structured.get("stdout"):
                 stdout_parts.append(redact_secrets(str(structured["stdout"]), redact_values))
             elif res.get("text") and not structured:
@@ -394,27 +408,30 @@ class ColabService:
 
     def handle_bootstrap_drive(self, args: dict[str, Any]) -> dict[str, Any]:
         remote = drive.validate_remote_name(str(args.get("remote", "gdrive")) or "gdrive")
-        sanitized_token, scope, raw_token = drive.mint_ephemeral_rclone_token(
-            remote,
-            self.settings.rclone_conf_file,
-        )
+        cfg = drive.mint_ephemeral_rclone_token(remote, self.settings.rclone_conf_file)
         slot = args.get("slot")
         ensured = self.ensure_runtime_and_session(
             spec=str(args.get("spec", "auto")),
             new_session=False,
             slot=str(slot) if slot else None,
         )
-        bootstrap_code = drive.build_drive_bootstrap_code(remote, sanitized_token, scope)
+        bootstrap_code = drive.build_drive_bootstrap_code(
+            cfg.remote,
+            cfg.sanitized_token,
+            cfg.scope,
+            team_drive=cfg.team_drive,
+            root_folder_id=cfg.root_folder_id,
+        )
         exec_res = self.execute_in_session(
             ensured["session"],
             bootstrap_code,
             max_continuations=1,
-            redact_values=(raw_token, sanitized_token),
+            redact_values=(cfg.raw_access_token, cfg.sanitized_token),
         )
         if not exec_res["ok"]:
             detail = redact_secrets(
                 str(exec_res["stderr"] or exec_res["error"] or "unknown error"),
-                (raw_token, sanitized_token),
+                (cfg.raw_access_token, cfg.sanitized_token),
             )
             raise RuntimeError(f"Drive bootstrap failed in Colab: {detail}")
         return {
@@ -422,7 +439,7 @@ class ColabService:
             "slot": ensured["slot"],
             "runtime": ensured["runtime"],
             "session": ensured["session"],
-            "remote": remote,
+            "remote": cfg.remote,
             "mode": "ephemeral_access_token_in_ram_only",
             "drive_quota": exec_res["stdout"].strip(),
         }

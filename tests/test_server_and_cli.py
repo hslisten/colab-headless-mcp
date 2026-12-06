@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from colab_headless_mcp import cli
 from colab_headless_mcp.config import SPECS, Settings
 from colab_headless_mcp.server import McpStdioServer
@@ -18,6 +20,7 @@ class MockUpstreamClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.timeout_first_exec = False
+        self.error_timeout_first_exec = False
         self.exec_attempts = 0
         self.fail_next_exec_with_secret: str | None = None
 
@@ -65,6 +68,12 @@ class MockUpstreamClient:
             self.exec_attempts += 1
             if self.timeout_first_exec and self.exec_attempts == 1:
                 raise TimeoutError("Read timed out after 600s")
+            if self.error_timeout_first_exec and self.exec_attempts == 1:
+                return {
+                    "text": "DEADLINE_EXCEEDED: execution stream timed out",
+                    "structured": None,
+                    "is_error": True,
+                }
             if self.fail_next_exec_with_secret is not None:
                 leak = self.fail_next_exec_with_secret
                 self.fail_next_exec_with_secret = None
@@ -204,3 +213,29 @@ def test_cli_dispatches_status_ensure_and_delete(tmp_path: Path, capsys):
     deleted = json.loads(capsys.readouterr().out)
     assert deleted["ok"] is True
     assert deleted["removed_slots"] == ["w1"]
+
+
+def test_slot_spec_mismatch_refuses_to_orphan_running_vm(tmp_path: Path):
+    service, _ = _make_service(tmp_path)
+    ensured = service.handle_ensure_runtime({"slot": "work", "spec": "gpu_l4"})
+    assert ensured["spec"] == "gpu_l4"
+
+    # Reusing with spec='auto' or matching spec succeeds.
+    reused = service.handle_ensure_runtime({"slot": "work", "spec": "auto"})
+    assert reused["reused_runtime"] is True
+
+    # Requesting a conflicting spec on the same active slot must raise instead of leaking the VM.
+    with pytest.raises(ValueError, match="already holds active runtime"):
+        service.handle_ensure_runtime({"slot": "work", "spec": "cpu"})
+
+
+def test_exec_continues_when_upstream_returns_mcp_deadline_error(tmp_path: Path):
+    service, client = _make_service(tmp_path)
+    client.error_timeout_first_exec = True
+
+    out = service.handle_exec({"code": "print(1)", "spec": "cpu", "slot": "longjob"})
+    assert out["ok"] is True
+    assert out["continuations"] == 1
+    exec_calls = [args for name, args in client.calls if name == "execute_code"]
+    assert len(exec_calls) == 2
+    assert exec_calls[0]["executionId"] == exec_calls[1]["executionId"]

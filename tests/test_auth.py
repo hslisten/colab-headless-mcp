@@ -39,7 +39,7 @@ def test_write_private_json_sets_0600_mode(tmp_path: Path):
 
 def test_oauth_callback_ignores_favicon_and_captures_real_code():
     state = "nonce-12345"
-    server, ready, captured = auth.capture_oauth_callback(state, timeout_s=5.0)
+    server, ready, captured = auth.capture_oauth_callback(timeout_s=5.0)
     port = server.server_address[1]
 
     def _client_flow() -> None:
