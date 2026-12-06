@@ -1,0 +1,206 @@
+"""End-to-end tests for ColabService, stdio JSON-RPC 2.0 MCP server, and CLI."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from colab_headless_mcp import cli
+from colab_headless_mcp.config import SPECS, Settings
+from colab_headless_mcp.server import McpStdioServer
+from colab_headless_mcp.state import StateStore
+from colab_headless_mcp.tools import ColabService
+
+
+class MockUpstreamClient:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.timeout_first_exec = False
+        self.exec_attempts = 0
+        self.fail_next_exec_with_secret: str | None = None
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout_s: int = 660,
+    ) -> dict[str, Any]:
+        args = dict(arguments or {})
+        self.calls.append((name, args))
+        if name == "get_subscription":
+            return {"text": "PRO_PLUS", "structured": {"tier": "PRO_PLUS"}, "is_error": False}
+        if name == "list_runtime_specs":
+            return {
+                "text": "",
+                "structured": {
+                    "runtimeSpecs": [
+                        {
+                            "eligible": True,
+                            "runtimeSpec": {
+                                "accelerator": "L4",
+                                "shape": "SHAPE_STANDARD",
+                                "variant": "VARIANT_GPU",
+                            },
+                        }
+                    ]
+                },
+                "is_error": False,
+            }
+        if name == "list_runtimes":
+            return {"text": "", "structured": {"runtimes": []}, "is_error": False}
+        if name == "get_runtime":
+            return {"text": "", "structured": {"name": args["name"]}, "is_error": False}
+        if name == "create_runtime":
+            return {"text": "", "structured": {"name": "runtimes/rt-demo"}, "is_error": False}
+        if name == "create_session":
+            return {
+                "text": "",
+                "structured": {"name": f"{args['parent']}/sessions/s-demo"},
+                "is_error": False,
+            }
+        if name == "execute_code":
+            self.exec_attempts += 1
+            if self.timeout_first_exec and self.exec_attempts == 1:
+                raise TimeoutError("Read timed out after 600s")
+            if self.fail_next_exec_with_secret is not None:
+                leak = self.fail_next_exec_with_secret
+                self.fail_next_exec_with_secret = None
+                return {
+                    "text": "",
+                    "structured": {"stderr": f"boom with {leak}", "executionError": "Error"},
+                    "is_error": True,
+                }
+            return {
+                "text": "",
+                "structured": {"stdout": "hello from colab\n", "stderr": ""},
+                "is_error": False,
+            }
+        if name == "delete_runtime":
+            return {"text": "deleted", "structured": None, "is_error": False}
+        raise AssertionError(f"Unexpected upstream tool {name}")
+
+
+def _make_service(tmp_path: Path) -> tuple[ColabService, MockUpstreamClient]:
+    settings = Settings.from_env(config_dir=tmp_path)
+    client = MockUpstreamClient()
+    service = ColabService(
+        settings=settings,
+        client=client,  # type: ignore[arg-type]
+        state=StateStore(settings.state_file, settings.state_lock_file),
+    )
+    return service, client
+
+
+def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
+    service, _ = _make_service(tmp_path)
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "colab_status"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "nonexistent"}},
+        {"jsonrpc": "2.0", "id": 6, "method": "unknown/method"},
+    ]
+    stdin_buf = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n{bad json\n")
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+
+    McpStdioServer(service, stdin=stdin_buf, stdout=stdout_buf, stderr=stderr_buf).serve_forever()
+    responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+
+    assert responses[0]["id"] == 1
+    assert responses[0]["result"]["serverInfo"]["name"] == "colab-headless-mcp"
+    assert responses[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+    tools = {t["name"]: t for t in responses[2]["result"]["tools"]}
+    assert set(tools) == {
+        "colab_status",
+        "colab_ensure_runtime",
+        "colab_exec",
+        "colab_run_script",
+        "colab_upload",
+        "colab_download",
+        "colab_bootstrap_drive",
+        "colab_inject_secret",
+        "colab_list",
+        "colab_delete",
+    }
+    # Ensure schema descriptions stay synchronized with SPECS (no phantom gpu_l4_highmem).
+    ensure_desc = tools["colab_ensure_runtime"]["description"]
+    assert "gpu_l4_highmem" not in ensure_desc
+    for spec_name in SPECS:
+        assert spec_name in ensure_desc
+    assert "max_continuations" in tools["colab_run_script"]["inputSchema"]["properties"]
+
+    assert responses[3]["id"] == 4
+    assert responses[3]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
+    assert responses[4]["result"]["isError"] is True
+    assert responses[5]["error"]["code"] == -32601
+    assert responses[6]["error"]["code"] == -32700
+
+
+def test_exec_continuation_and_ephemeral_keep_false(tmp_path: Path):
+    service, client = _make_service(tmp_path)
+    client.timeout_first_exec = True
+
+    out = service.handle_exec({"code": "print(1)", "spec": "auto", "keep": False, "slot": "job1"})
+    assert out["ok"] is True
+    assert out["continuations"] == 1
+    assert out["spec"] == "gpu_l4"
+    assert out["kept"] is False
+
+    exec_calls = [args for name, args in client.calls if name == "execute_code"]
+    assert len(exec_calls) == 2
+    assert exec_calls[0]["executionId"] == exec_calls[1]["executionId"]
+    assert any(name == "delete_runtime" for name, _ in client.calls)
+    assert service.state.load()["slots"] == {}
+
+
+def test_run_script_cleans_up_temp_file_and_redacts_secret_errors(tmp_path: Path, monkeypatch):
+    service, client = _make_service(tmp_path)
+    script = tmp_path / "demo.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+
+    res = service.handle_run_script({"path": str(script), "args": ["--flag"], "spec": "cpu"})
+    assert res["ok"] is True
+    exec_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
+    assert "os.unlink(_path)" in exec_code
+    assert "'--flag'" in exec_code
+
+    # Verify secret redaction when remote drive/secret injection errors out.
+    monkeypatch.setenv("COLAB_MCP_ALLOWED_ENV", "MY_TOKEN")
+    monkeypatch.setenv("MY_TOKEN", "very_sensitive_secret_777")
+    client.fail_next_exec_with_secret = "very_sensitive_secret_777"
+    with io.StringIO() as out_buf:
+        server = McpStdioServer(service, stdout=out_buf)
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "colab_inject_secret", "arguments": {"name": "MY_TOKEN"}},
+            }
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is True
+        assert "very_sensitive_secret_777" not in resp["result"]["content"][0]["text"]
+
+
+def test_cli_dispatches_status_ensure_and_delete(tmp_path: Path, capsys):
+    service, _ = _make_service(tmp_path)
+    assert cli.main(["status"], service=service) == 0
+    assert json.loads(capsys.readouterr().out)["subscription"] == {"tier": "PRO_PLUS"}
+
+    assert cli.main(["ensure", "--slot", "w1", "--spec", "cpu"], service=service) == 0
+    ensured = json.loads(capsys.readouterr().out)
+    assert ensured["slot"] == "w1"
+    assert ensured["spec"] == "cpu"
+
+    assert cli.main(["delete", "--slot", "w1"], service=service) == 0
+    deleted = json.loads(capsys.readouterr().out)
+    assert deleted["ok"] is True
+    assert deleted["removed_slots"] == ["w1"]

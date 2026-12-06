@@ -1,0 +1,174 @@
+"""Unified CLI entrypoint: stdio MCP server (`serve`), OAuth setup (`auth`), and runtime ops."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from colab_headless_mcp import __version__, auth
+from colab_headless_mcp.config import Settings
+from colab_headless_mcp.server import McpStdioServer
+from colab_headless_mcp.tools import ColabService
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="colab-headless-mcp",
+        description="Zero-dependency stdio MCP bridge and CLI for Google Colab runtimes",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Override config directory (default: COLAB_MCP_CONFIG_DIR or "
+            "~/.config/colab-headless-mcp)"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("serve", help="Run the JSON-RPC 2.0 stdio MCP server (default when no args)")
+
+    p_auth = sub.add_parser("auth", help="Configure Google OAuth 2.0 PKCE credentials")
+    p_auth.add_argument("--client-secret", type=Path, help="Path to Desktop OAuth client JSON")
+    p_auth.add_argument("--project", type=str, help="Google Cloud quota project ID")
+    p_auth.add_argument(
+        "--set-project",
+        type=str,
+        help="Update quota_project_id on existing OAuth/ADC credentials",
+    )
+    p_auth.add_argument(
+        "--manual",
+        action="store_true",
+        help="Paste localhost redirect URL manually instead of waiting on a local callback",
+    )
+
+    sub.add_parser("status", help="Show Colab subscription tier, eligible specs, and runtimes")
+    sub.add_parser("list", help="List active Colab runtimes and local managed slots")
+
+    p_ens = sub.add_parser("ensure", help="Provision or reuse a Colab runtime and kernel session")
+    p_ens.add_argument("--slot", default=None)
+    p_ens.add_argument("--spec", default="auto")
+    p_ens.add_argument("--new-session", action="store_true")
+
+    p_exec = sub.add_parser("exec", help="Execute Python code or a .py file inside a Colab session")
+    p_exec.add_argument("--slot", default=None)
+    p_exec.add_argument("--spec", default="auto")
+    p_exec.add_argument("--code", default="")
+    p_exec.add_argument("--file", type=Path, default=None)
+    p_exec.add_argument("--no-keep", action="store_true", help="Delete runtime after execution")
+    p_exec.add_argument("--max-continuations", type=int, default=6)
+
+    p_up = sub.add_parser("upload", help="Upload a local file to Colab")
+    p_up.add_argument("--slot", default=None)
+    p_up.add_argument("--runtime", default=None)
+    p_up.add_argument("--local", required=True)
+    p_up.add_argument("--remote", required=True)
+
+    p_dl = sub.add_parser("download", help="Stream-download a file from Colab")
+    p_dl.add_argument("--slot", default=None)
+    p_dl.add_argument("--runtime", default=None)
+    p_dl.add_argument("--remote", required=True)
+    p_dl.add_argument("--local", required=True)
+
+    p_drv = sub.add_parser("bootstrap-drive", help="Bootstrap ephemeral rclone Drive access")
+    p_drv.add_argument("--slot", default=None)
+    p_drv.add_argument("--spec", default="auto")
+    p_drv.add_argument("--remote", default="gdrive")
+
+    p_sec = sub.add_parser("inject-secret", help="Inject an allowlisted secret into Colab RAM")
+    p_sec.add_argument("--name", required=True)
+    p_sec.add_argument("--slot", default=None)
+    p_sec.add_argument("--spec", default="auto")
+
+    p_del = sub.add_parser("delete", help="Delete an active Colab runtime")
+    p_del.add_argument("--slot", default=None)
+    p_del.add_argument("--runtime", default=None)
+
+    return parser
+
+
+def main(argv: list[str] | None = None, *, service: ColabService | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    settings = Settings.from_env(config_dir=args.config_dir)
+
+    if args.command in (None, "serve"):
+        McpStdioServer(service=service or ColabService(settings)).serve_forever()
+        return 0
+
+    if args.command == "auth":
+        if args.set_project:
+            out_path = auth.set_project_only(args.set_project, settings=settings)
+            print(f"Updated quota_project_id={args.set_project} in {out_path}")
+            return 0
+        if not args.client_secret:
+            parser.error("auth requires --client-secret <path> or --set-project <GCP_PROJECT_ID>")
+        auth.run_pkce_login(
+            args.client_secret.expanduser(),
+            args.project,
+            manual=bool(args.manual),
+            settings=settings,
+        )
+        return 0
+
+    svc = ColabService(settings) if service is None else service
+    if args.command == "status":
+        out = svc.handle_status({})
+    elif args.command == "list":
+        out = svc.handle_list({})
+    elif args.command == "ensure":
+        out = svc.handle_ensure_runtime(
+            {"slot": args.slot, "spec": args.spec, "new_session": args.new_session}
+        )
+    elif args.command == "exec":
+        code = args.file.read_text(encoding="utf-8") if args.file else args.code
+        out = svc.handle_exec(
+            {
+                "slot": args.slot,
+                "spec": args.spec,
+                "code": code,
+                "keep": not args.no_keep,
+                "max_continuations": args.max_continuations,
+            }
+        )
+    elif args.command == "upload":
+        out = svc.handle_upload(
+            {
+                "slot": args.slot,
+                "runtime": args.runtime,
+                "local_path": args.local,
+                "remote_path": args.remote,
+            }
+        )
+    elif args.command == "download":
+        out = svc.handle_download(
+            {
+                "slot": args.slot,
+                "runtime": args.runtime,
+                "remote_path": args.remote,
+                "local_path": args.local,
+            }
+        )
+    elif args.command == "bootstrap-drive":
+        out = svc.handle_bootstrap_drive(
+            {"slot": args.slot, "spec": args.spec, "remote": args.remote}
+        )
+    elif args.command == "inject-secret":
+        out = svc.handle_inject_secret(
+            {"name": args.name, "slot": args.slot, "spec": args.spec}
+        )
+    elif args.command == "delete":
+        out = svc.handle_delete({"slot": args.slot, "runtime": args.runtime})
+    else:
+        raise ValueError(f"Unsupported command: {args.command}")
+
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

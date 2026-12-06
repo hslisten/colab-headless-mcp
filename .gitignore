@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local secrets & OAuth credentials (never commit)
+client_secret*.json
+colab_oauth.json
+colab_runtime_state.json
+colab_runtime_state.lock
+rclone.conf
+.env
+.env.*
+
+# Editors & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
