@@ -7,23 +7,39 @@ description: >-
 
 # Headless Google Colab Offloading Workflow
 
-## 1. Two-Tier Storage Rule (Drive Cold Lake ↔ Colab Local NVMe)
+## 1. Right-Sized Hardware & Two-Tier Storage (Drive Cold Lake ↔ Colab Local NVMe)
 
-Headless Colab runtimes provisioned through MCP do not use interactive browser `google.colab.drive.mount()`. Always stage data onto local Colab NVMe SSD (`/tmp/...`) before heavy compute:
+Headless Colab runtimes provisioned through MCP do not use interactive browser `google.colab.drive.mount()`. Match hardware to workload and always stage data onto local Colab NVMe SSD (`/tmp/...`) before heavy compute:
 
-1. Provision a named slot with `colab_ensure_runtime` (choose `cpu_highmem` for CPU-bound ETL/builds, or `gpu_l4` / `gpu_a100` / `gpu_t4_highmem` for GPU training).
-2. Call `colab_bootstrap_drive` to inject a short-lived (~1 h) `rclone` access token into Colab kernel RAM. Re-call `colab_bootstrap_drive` before transfers if a session runs longer than 50 minutes.
-3. Pull consolidated `.tar` archives or parallel slices (`rclone copy --transfers 16`) from your Drive remote into `/tmp/work`.
-4. Run training or data pipelines strictly against `/tmp/work` on local NVMe.
-5. Push output artifacts back to Google Drive via `rclone copy`, or download small results locally with `colab_download`.
+1. **Separate CPU vs GPU workloads**:
+   - Provision `cpu_highmem` (or `cpu_best`) for CPU-bound ETL, builds, and single-threaded data processing — never tie up a paid GPU runtime for CPU-only replay/preprocessing.
+   - Provision `gpu_best` (or an explicit fallback list like `gpu_h100,gpu_a100_highmem,gpu_a100,gpu_l4`) strictly for GPU training/inference. `colab_ensure_runtime` automatically steps down on capacity/precondition rejections in a single call.
+2. **Bootstrap RAM-only Drive access**:
+   - Call `colab_bootstrap_drive` to install SHA256-verified `rclone` and write a short-lived (~1 h) `access_token` into RAM-only `/dev/shm/.colab_rclone_ephemeral.conf` (`0600`, zero `refresh_token`).
+   - Re-call `colab_bootstrap_drive` every ~45–50 minutes during multi-hour jobs; detached `colab_job` subprocesses pick up the refreshed token live without restarting.
+3. **Stage to NVMe `/tmp`**:
+   - Pull consolidated `.tar` archives or parallel slices (`rclone copy --transfers 16`) from Drive into `/tmp/work`.
+   - Run training or ETL strictly against `/tmp/work` on local NVMe.
+4. **Sync & download**:
+   - Push output artifacts back to Drive via `rclone copy`, or pull files/directories locally with `colab_download` (`recursive=true` for directories).
 
-## 2. Secret Isolation
+## 2. Short Interactive Steps vs Long Background Jobs
 
-- Never embed API keys, OAuth refresh tokens, or `rclone.conf` inside `colab_exec` code strings.
-- Use `colab_bootstrap_drive` for Google Drive access and `colab_inject_secret` for operator-allowlisted API keys.
+- **Short interactive cells (< 4 min)**: use `colab_exec` (240 s stream windows with automatic `executionId` continuation across transient proxy drops). Keep in-memory state warm across quick steps.
+- **Long jobs (> 5–10 min)**: prefer **`colab_job(action="start", ...)`** over a single blocking `colab_exec`:
+  - Runs in a detached subprocess with unbuffered live logs at `/tmp/colab-jobs/<job_id>/output.log` and atomic status in `meta.json`.
+  - Cannot be killed by HTTP proxy stream drops (`IncompleteRead` / `502`).
+  - Keeps the main Jupyter kernel **idle** so you can monitor progress (`colab_job(action="status")` / `action="logs"`), inspect files (`colab_inspect(action="ls")` / `"tail"`), check GPU/RAM, and hot-refresh the Drive token via `colab_bootstrap_drive` at any time.
+  - Note on Colab idle reclamation: during multi-hour detached jobs, send a brief heartbeat (`colab_exec("print('keepalive')")`) every ~15–20 minutes so Colab recognizes the runtime as active.
 
-## 3. Compute-Unit Hygiene
+## 3. Non-Blocking Observability
 
-- Keep long jobs in the foreground of `colab_exec` (which auto-continues across 600 s windows) rather than leaving the kernel idle behind detached background processes, which can trigger Colab idle reclamation.
-- Reuse persistent sessions (`keep=true`) while iterating so large datasets remain warm in RAM.
-- Always call `colab_delete` (and confirm with `colab_list`) as soon as outputs are safely synced.
+- Never guess if a kernel is stuck or queue another blocking `colab_exec` behind a busy kernel:
+  - Call `colab_inspect(action="kernel", slot=...)` (returns `idle`/`busy` in < 1 s via Jupyter REST).
+  - Call `colab_inspect(action="ls", remote_path="/tmp/work", slot=...)` or `colab_inspect(action="tail", remote_path="/tmp/...", slot=...)` to check disk outputs and logs without touching the Python kernel.
+
+## 4. Secret Isolation & Compute-Unit Hygiene
+
+- Never embed API keys, OAuth refresh tokens, or `rclone.conf` inside `colab_exec` or `colab_job` code strings.
+- Use `colab_bootstrap_drive` for Drive access and `colab_inject_secret` for operator-allowlisted API keys.
+- Check `colab_status` / `colab_list` (`uptime_minutes`, `kernel_state`) and **always** call `colab_delete` (and confirm with `colab_list`) as soon as outputs are safely synced.

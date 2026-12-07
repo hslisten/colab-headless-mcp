@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-headless-mcp"
-version = "0.1.1"
-description = "Zero-dependency stdio MCP bridge and CLI for headless Google Colab runtimes with multi-slot orchestration, chunked file transfer, and ephemeral Google Drive staging"
+version = "0.2.0"
+description = "Zero-dependency stdio MCP bridge and CLI for headless Google Colab runtimes with detached jobs, non-blocking REST inspection, multi-slot orchestration, chunked transfers, and RAM-only Drive staging"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

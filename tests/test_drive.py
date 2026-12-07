@@ -78,7 +78,7 @@ def test_resolve_rclone_conf_falls_back_to_rclone_config_file(tmp_path: Path, mo
     assert drive.resolve_rclone_conf(tmp_path / "nonexistent.conf") == discovered
 
 
-def test_bootstrap_code_is_valid_python_with_versioned_sha256_verification():
+def test_bootstrap_code_is_valid_python_with_versioned_sha256_and_shm_ram_config():
     code = drive.build_drive_bootstrap_code(
         "my-drive",
         '{"access_token":"tok"}',
@@ -90,6 +90,8 @@ def test_bootstrap_code_is_valid_python_with_versioned_sha256_verification():
     assert "downloads.rclone.org/version.txt" in code
     assert "SHA256SUMS" in code
     assert "hashlib.sha256" in code
+    assert drive.EPHEMERAL_SHM_RCLONE_CONF in code
+    assert "0o600" in code
     assert "RCLONE_CONFIG_MY_DRIVE_TOKEN" in code
     assert "RCLONE_CONFIG_MY_DRIVE_TEAM_DRIVE" in code
     assert "RCLONE_CONFIG_MY_DRIVE_ROOT_FOLDER_ID" in code

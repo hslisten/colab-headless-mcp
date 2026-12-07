@@ -12,6 +12,7 @@ from pathlib import Path
 from colab_headless_mcp.config import redact_secrets
 
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+EPHEMERAL_SHM_RCLONE_CONF = "/dev/shm/.colab_rclone_ephemeral.conf"
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,13 @@ def build_drive_bootstrap_code(
     team_drive: str = "",
     root_folder_id: str = "",
 ) -> str:
-    """Generate safe Colab kernel code to install SHA256-verified rclone and set RAM env vars."""
+    """Generate safe Colab kernel code to install SHA256-verified rclone and set RAM-only creds.
+
+    In addition to `os.environ` variables inside the kernel, writes an atomic mode-0600
+    config inside Linux RAM-backed `/dev/shm` (tmpfs, never persistent disk, zero refresh_token)
+    and sets `RCLONE_CONFIG` so detached background jobs automatically pick up hot-refreshed
+    short-lived access tokens without restarting.
+    """
     safe_remote = validate_remote_name(remote)
     env_prefix = safe_remote.upper().replace("-", "_")
     type_key = f"RCLONE_CONFIG_{env_prefix}_TYPE"
@@ -132,19 +139,24 @@ def build_drive_bootstrap_code(
     root_folder_key = f"RCLONE_CONFIG_{env_prefix}_ROOT_FOLDER_ID"
     remote_target = f"{safe_remote}:"
 
-    extra_env_lines = ""
+    env_lines = (
+        f"    os.environ[{type_key!r}] = 'drive'\n"
+        f"    os.environ[{scope_key!r}] = {scope!r}\n"
+        f"    os.environ[{token_key!r}] = {sanitized_token!r}\n"
+    )
     if team_drive:
-        extra_env_lines += f"os.environ[{team_drive_key!r}] = {team_drive!r}\n"
+        env_lines += f"    os.environ[{team_drive_key!r}] = {team_drive!r}\n"
     if root_folder_id:
-        extra_env_lines += f"os.environ[{root_folder_key!r}] = {root_folder_id!r}\n"
+        env_lines += f"    os.environ[{root_folder_key!r}] = {root_folder_id!r}\n"
 
     return (
-        "import hashlib, io, os, shutil, subprocess, urllib.request, zipfile\n"
+        "import configparser, hashlib, io, os, secrets as _sec, shutil, subprocess, "
+        "urllib.request, zipfile\n"
         "\n"
         "def _install_rclone():\n"
         "    if shutil.which('rclone') is not None:\n"
         "        return\n"
-        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.1'}\n"
+        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.2'}\n"
         "    try:\n"
         "        _ver_req = urllib.request.Request(\n"
         "            'https://downloads.rclone.org/version.txt', headers=_hdr\n"
@@ -183,11 +195,43 @@ def build_drive_bootstrap_code(
         "            ['apt-get', 'install', '-y', '-qq', 'rclone'], check=True, timeout=120\n"
         "        )\n"
         "\n"
+        "def _write_ram_rclone_conf(_remote, _scope, _token, _team_drive, _root_folder):\n"
+        "    if not os.path.isdir('/dev/shm'):\n"
+        "        return False\n"
+        f"    _conf = {EPHEMERAL_SHM_RCLONE_CONF!r}\n"
+        "    _cp = configparser.ConfigParser(interpolation=None)\n"
+        "    if os.path.isfile(_conf):\n"
+        "        _cp.read(_conf, encoding='utf-8')\n"
+        "    _sec_map = {'type': 'drive', 'scope': _scope, 'token': _token}\n"
+        "    if _team_drive:\n"
+        "        _sec_map['team_drive'] = _team_drive\n"
+        "    if _root_folder:\n"
+        "        _sec_map['root_folder_id'] = _root_folder\n"
+        "    _cp[_remote] = _sec_map\n"
+        "    _tmp = f'{_conf}.{os.getpid()}.{_sec.token_hex(4)}.tmp'\n"
+        "    _fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "    try:\n"
+        "        with os.fdopen(_fd, 'w', encoding='utf-8') as _fh:\n"
+        "            _cp.write(_fh)\n"
+        "        os.replace(_tmp, _conf)\n"
+        "        os.chmod(_conf, 0o600)\n"
+        "        os.environ['RCLONE_CONFIG'] = _conf\n"
+        "        return True\n"
+        "    except Exception:\n"
+        "        try:\n"
+        "            os.unlink(_tmp)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        raise\n"
+        "\n"
         "_install_rclone()\n"
-        f"os.environ[{type_key!r}] = 'drive'\n"
-        f"os.environ[{scope_key!r}] = {scope!r}\n"
-        f"os.environ[{token_key!r}] = {sanitized_token!r}\n"
-        f"{extra_env_lines}"
+        f"if _write_ram_rclone_conf({safe_remote!r}, {scope!r}, {sanitized_token!r}, "
+        f"{team_drive!r}, {root_folder_id!r}):\n"
+        f"    for _k in ({type_key!r}, {scope_key!r}, {token_key!r}, "
+        f"{team_drive_key!r}, {root_folder_key!r}):\n"
+        "        os.environ.pop(_k, None)\n"
+        "else:\n"
+        f"{env_lines}"
         f"_check = subprocess.run(['rclone', 'about', {remote_target!r}], "
         "capture_output=True, text=True, check=True, timeout=30)\n"
         "print(_check.stdout.strip())\n"

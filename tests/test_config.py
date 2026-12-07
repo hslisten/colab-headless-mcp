@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from colab_headless_mcp.config import (
     AUTO_GPU_ORDER,
+    SPEC_ALIASES,
     SPECS,
     Settings,
+    parse_spec_candidates,
     redact_secrets,
     valid_specs_summary,
 )
@@ -30,14 +34,35 @@ def test_auto_gpu_order_is_subset_of_specs():
         assert spec_name in SPECS
     summary = valid_specs_summary()
     assert summary.startswith("auto, ")
+    for alias in SPEC_ALIASES:
+        assert alias in summary
     for spec_name in SPECS:
         assert spec_name in summary
 
 
-def test_redact_secrets_scrubs_tokens_and_explicit_values():
+def test_parse_spec_candidates_handles_aliases_lists_and_rejects_unknown():
+    cands, is_alias = parse_spec_candidates("gpu_best")
+    assert is_alias is True
+    assert cands == AUTO_GPU_ORDER
+
+    cands2, is_alias2 = parse_spec_candidates("gpu_h100, gpu_a100_highmem, gpu_l4, gpu_h100")
+    assert is_alias2 is False
+    assert cands2 == ("gpu_h100", "gpu_a100_highmem", "gpu_l4")
+
+    cands3, is_alias3 = parse_spec_candidates("cpu_best")
+    assert is_alias3 is True
+    assert cands3 == ("cpu_highmem", "cpu")
+
+    with pytest.raises(ValueError, match="Unknown spec"):
+        parse_spec_candidates("gpu_l4,gpu_fake99")
+
+
+def test_redact_secrets_scrubs_tokens_jwts_and_explicit_values():
+    fake_jwt = "eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJncHUtbDQifQ.F5VSoOn2XCoJLeJz"
     raw = (
-        'Authorization: Bearer super_secret_bearer_token_123 '
-        'ya29.a0AfH6SMBxYz1234567890 1//0gAbCdEfGhIjKlMnOpQrStUvWx '
+        "Authorization: Bearer super_secret_bearer_token_123 "
+        "ya29.a0AfH6SMBxYz1234567890 1//0gAbCdEfGhIjKlMnOpQrStUvWx "
+        f"{fake_jwt} "
         '{"access_token": "tok_abc", "refresh_token": "ref_xyz"} '
         "custom=my_private_api_key_999"
     )
@@ -45,6 +70,8 @@ def test_redact_secrets_scrubs_tokens_and_explicit_values():
     assert "super_secret_bearer_token_123" not in cleaned
     assert "ya29.a0AfH6SMBxYz1234567890" not in cleaned
     assert "1//0gAbCdEfGhIjKlMnOpQrStUvWx" not in cleaned
+    assert fake_jwt not in cleaned
+    assert "[REDACTED_JWT]" in cleaned
     assert "tok_abc" not in cleaned
     assert "ref_xyz" not in cleaned
     assert "my_private_api_key_999" not in cleaned

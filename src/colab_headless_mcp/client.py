@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -49,7 +50,20 @@ class ColabUpstreamClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                text = resp.read().decode("utf-8", errors="replace")
+                try:
+                    raw = resp.read()
+                except http.client.IncompleteRead as exc:
+                    partial_text = exc.partial.decode("utf-8", errors="replace")
+                    parsed = None
+                    with contextlib.suppress(Exception):
+                        parsed = self.parse_mcp_body(partial_text)
+                    if parsed is not None:
+                        return resp.status, resp_headers, partial_text
+                    raise RuntimeError(
+                        "Colab MCP stream interrupted "
+                        f"(IncompleteRead: {len(exc.partial)} bytes read)"
+                    ) from exc
+                text = raw.decode("utf-8", errors="replace")
                 return resp.status, resp_headers, text
         except urllib.error.HTTPError as exc:
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}

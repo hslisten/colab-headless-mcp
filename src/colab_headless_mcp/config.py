@@ -14,7 +14,8 @@ SERVER_NAME = "colab-headless-mcp"
 
 CHUNK_BYTES = 4 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1 * 1024 * 1024
-MAX_CONTINUATIONS_LIMIT = 48
+EXEC_STREAM_TIMEOUT_S = 240
+MAX_CONTINUATIONS_LIMIT = 72
 
 # Single source of truth for hardware runtime specs supported by Colab MCP.
 SPECS: dict[str, dict[str, str]] = {
@@ -32,12 +33,21 @@ SPECS: dict[str, dict[str, str]] = {
 }
 
 AUTO_GPU_ORDER: tuple[str, ...] = (
+    "gpu_h100",
     "gpu_a100_highmem",
     "gpu_a100",
+    "gpu_g4",
     "gpu_l4",
     "gpu_t4_highmem",
     "gpu_t4",
 )
+
+SPEC_ALIASES: dict[str, tuple[str, ...]] = {
+    "auto": AUTO_GPU_ORDER,
+    "gpu_best": AUTO_GPU_ORDER,
+    "tpu_best": ("tpu_v6e1", "tpu_v5e1"),
+    "cpu_best": ("cpu_highmem", "cpu"),
+}
 
 RUNTIME_RE = re.compile(r"runtimes/[A-Za-z0-9._-]+")
 SESSION_RE = re.compile(r"runtimes/[A-Za-z0-9._-]+/sessions/[A-Za-z0-9._-]+")
@@ -45,6 +55,7 @@ SESSION_RE = re.compile(r"runtimes/[A-Za-z0-9._-]+/sessions/[A-Za-z0-9._-]+")
 _GOOGLE_ACCESS_TOKEN_RE = re.compile(r"ya29\.[A-Za-z0-9._~+/-]{10,}")
 _GOOGLE_REFRESH_TOKEN_RE = re.compile(r"1//[A-Za-z0-9._~+/-]{10,}")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _JSON_TOKEN_FIELD_RE = re.compile(
     r'("(?:access_token|refresh_token|client_secret|token)"\s*:\s*")([^"]+)(")',
     re.IGNORECASE,
@@ -107,12 +118,41 @@ class Settings:
 
 
 def valid_specs_summary() -> str:
-    """Human-readable hardware spec list derived directly from `SPECS`."""
-    return "auto, " + ", ".join(SPECS)
+    """Human-readable hardware spec list derived directly from `SPECS` and `SPEC_ALIASES`."""
+    return ", ".join((*SPEC_ALIASES, *SPECS))
+
+
+def parse_spec_candidates(spec: str) -> tuple[tuple[str, ...], bool]:
+    """Parse a spec string (single spec, alias, or comma-separated fallback priority list).
+
+    Returns `(candidates, filter_by_eligible)` where `filter_by_eligible` is True only when
+    the caller passed a pure alias (`auto`, `gpu_best`, `tpu_best`, `cpu_best`).
+    """
+    cleaned = spec.strip() or "auto"
+    if cleaned in SPEC_ALIASES:
+        return SPEC_ALIASES[cleaned], True
+
+    raw_parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+    if not raw_parts:
+        return SPEC_ALIASES["auto"], True
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for part in raw_parts:
+        expanded = SPEC_ALIASES.get(part, (part,))
+        for item in expanded:
+            if item not in SPECS:
+                raise ValueError(
+                    f"Unknown spec {item!r}. Valid specs: {valid_specs_summary()}"
+                )
+            if item not in seen:
+                seen.add(item)
+                candidates.append(item)
+    return tuple(candidates), False
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Scrub OAuth tokens, Bearer headers, and caller-supplied secrets from error/log text."""
+    """Scrub OAuth tokens, JWTs, Bearer headers, and caller-supplied secrets from error/log text."""
     redacted = text
     for secret in extra_secrets:
         cleaned = secret.strip()
@@ -121,6 +161,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     redacted = _GOOGLE_ACCESS_TOKEN_RE.sub("[REDACTED_ACCESS_TOKEN]", redacted)
     redacted = _GOOGLE_REFRESH_TOKEN_RE.sub("[REDACTED_REFRESH_TOKEN]", redacted)
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _JWT_RE.sub("[REDACTED_JWT]", redacted)
     redacted = _JSON_TOKEN_FIELD_RE.sub(r"\1[REDACTED]\3", redacted)
     return redacted
 

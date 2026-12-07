@@ -9,4 +9,4 @@ Contributions are welcome! Please keep these core principles in mind:
    uv run --group dev ruff check .
    uv run --group dev pytest -q
    ```
-4. **Keep hardware specs single-source**: update `SPECS` in `src/colab_headless_mcp/config.py`; tool schemas derive their spec lists automatically.
+4. **Keep hardware specs single-source**: update `SPECS` and `SPEC_ALIASES` in `src/colab_headless_mcp/config.py`; tool schemas derive their spec lists automatically.

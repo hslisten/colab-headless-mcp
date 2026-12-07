@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from colab_headless_mcp import cli
+from colab_headless_mcp import cli, jobs, jupyter
 from colab_headless_mcp.config import SPECS, Settings
 from colab_headless_mcp.server import McpStdioServer
 from colab_headless_mcp.state import StateStore
@@ -20,9 +21,26 @@ class MockUpstreamClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.timeout_first_exec = False
+        self.incomplete_read_first_exec = False
+        self.http_502_first_exec = False
         self.error_timeout_first_exec = False
         self.exec_attempts = 0
         self.fail_next_exec_with_secret: str | None = None
+        self.fail_specs: set[str] = set()
+        self.eligible_specs: list[dict[str, Any]] = [
+            {
+                "eligible": True,
+                "runtimeSpec": {
+                    "accelerator": "L4",
+                    "shape": "SHAPE_STANDARD",
+                    "variant": "VARIANT_GPU",
+                },
+            }
+        ]
+        self.active_runtimes_payload: dict[str, Any] = {"runtimes": []}
+
+    def get_connection_info(self, runtime_name: str) -> dict[str, str]:
+        return {"url": "https://jupyter.invalid", "token": "mock_proxy_token"}
 
     def call_tool(
         self,
@@ -38,25 +56,28 @@ class MockUpstreamClient:
         if name == "list_runtime_specs":
             return {
                 "text": "",
-                "structured": {
-                    "runtimeSpecs": [
-                        {
-                            "eligible": True,
-                            "runtimeSpec": {
-                                "accelerator": "L4",
-                                "shape": "SHAPE_STANDARD",
-                                "variant": "VARIANT_GPU",
-                            },
-                        }
-                    ]
-                },
+                "structured": {"runtimeSpecs": self.eligible_specs},
                 "is_error": False,
             }
         if name == "list_runtimes":
-            return {"text": "", "structured": {"runtimes": []}, "is_error": False}
+            return {"text": "", "structured": self.active_runtimes_payload, "is_error": False}
         if name == "get_runtime":
             return {"text": "", "structured": {"name": args["name"]}, "is_error": False}
         if name == "create_runtime":
+            req_spec = (args.get("runtime") or {}).get("runtimeSpec") or {}
+            acc = str(req_spec.get("accelerator", "")).upper()
+            shape = str(req_spec.get("shape", "")).upper()
+            for spec_key, spec_val in SPECS.items():
+                if (
+                    spec_val["accelerator"] == acc
+                    and spec_val["shape"] == shape
+                    and spec_key in self.fail_specs
+                ):
+                    return {
+                        "text": "Precondition check failed.",
+                        "structured": None,
+                        "is_error": True,
+                    }
             return {"text": "", "structured": {"name": "runtimes/rt-demo"}, "is_error": False}
         if name == "create_session":
             return {
@@ -67,7 +88,11 @@ class MockUpstreamClient:
         if name == "execute_code":
             self.exec_attempts += 1
             if self.timeout_first_exec and self.exec_attempts == 1:
-                raise TimeoutError("Read timed out after 600s")
+                raise TimeoutError("Read timed out after 240s")
+            if self.incomplete_read_first_exec and self.exec_attempts == 1:
+                raise http.client.IncompleteRead(b"partial", 500)
+            if self.http_502_first_exec and self.exec_attempts == 1:
+                raise RuntimeError("Colab MCP HTTP 502: Bad Gateway")
             if self.error_timeout_first_exec and self.exec_attempts == 1:
                 return {
                     "text": "DEADLINE_EXCEEDED: execution stream timed out",
@@ -130,6 +155,8 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
         "colab_status",
         "colab_ensure_runtime",
         "colab_exec",
+        "colab_job",
+        "colab_inspect",
         "colab_run_script",
         "colab_upload",
         "colab_download",
@@ -239,3 +266,117 @@ def test_exec_continues_when_upstream_returns_mcp_deadline_error(tmp_path: Path)
     exec_calls = [args for name, args in client.calls if name == "execute_code"]
     assert len(exec_calls) == 2
     assert exec_calls[0]["executionId"] == exec_calls[1]["executionId"]
+
+
+def test_exec_continues_on_incomplete_read_and_http_502(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("colab_headless_mcp.tools.time.sleep", lambda _s: None)
+    service, client = _make_service(tmp_path)
+    client.incomplete_read_first_exec = True
+    out = service.handle_exec({"code": "print(1)", "spec": "cpu", "slot": "inc"})
+    assert out["ok"] is True
+    assert out["continuations"] == 1
+
+    service2, client2 = _make_service(tmp_path / "sub2")
+    client2.http_502_first_exec = True
+    out2 = service2.handle_exec({"code": "print(2)", "spec": "cpu", "slot": "b502"})
+    assert out2["ok"] is True
+    assert out2["continuations"] == 1
+
+
+def test_ensure_runtime_auto_falls_back_on_precondition_failure(tmp_path: Path):
+    service, client = _make_service(tmp_path)
+    client.eligible_specs = [
+        {"eligible": True, "runtimeSpec": SPECS["gpu_h100"]},
+        {"eligible": True, "runtimeSpec": SPECS["gpu_a100_highmem"]},
+        {"eligible": True, "runtimeSpec": SPECS["gpu_l4"]},
+    ]
+    client.fail_specs = {"gpu_h100", "gpu_a100_highmem"}
+
+    ensured = service.handle_ensure_runtime({"spec": "gpu_best", "slot": "train"})
+    assert ensured["spec"] == "gpu_l4"
+    assert [a["spec"] for a in ensured["fallback_attempts"]] == ["gpu_h100", "gpu_a100_highmem"]
+
+    # Comma-separated explicit fallback list also steps down cleanly.
+    service2, client2 = _make_service(tmp_path / "sub")
+    client2.fail_specs = {"gpu_h100"}
+    ensured2 = service2.handle_ensure_runtime({"spec": "gpu_h100,gpu_l4", "slot": "train2"})
+    assert ensured2["spec"] == "gpu_l4"
+    assert len(ensured2["fallback_attempts"]) == 1
+
+
+def test_status_and_list_redact_runtime_jwt_and_enrich_slots(tmp_path: Path, monkeypatch):
+    service, client = _make_service(tmp_path)
+    secret_jwt = "eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJncHUtbDQifQ.SignatureSecretXYZ"
+    client.active_runtimes_payload = {
+        "runtimes": [
+            {
+                "name": "runtimes/rt-demo",
+                "connectionInfo": {
+                    "url": "https://rt-demo.colab.dev",
+                    "token": secret_jwt,
+                    "expireTime": "2026-12-07T12:00:00Z",
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    service.handle_ensure_runtime({"slot": "g1", "spec": "gpu_l4"})
+
+    st = service.handle_status({})
+    assert st["active_runtimes"]["runtimes"][0]["connectionInfo"]["token"] == "[REDACTED]"
+    assert secret_jwt not in json.dumps(st)
+    assert st["managed_state"]["slots"]["g1"]["kernel_state"] == "idle"
+    assert "uptime_minutes" in st["managed_state"]["slots"]["g1"]
+
+    ls = service.handle_list({})
+    assert ls["active_runtimes"]["runtimes"][0]["connectionInfo"]["token"] == "[REDACTED]"
+    assert ls["managed_state"]["slots"]["g1"]["kernel_state"] == "idle"
+
+
+def test_inspect_job_and_busy_drive_fast_fail(tmp_path: Path, monkeypatch, capsys):
+    service, _ = _make_service(tmp_path)
+    service.handle_ensure_runtime({"slot": "s1", "spec": "cpu"})
+
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=15: [{"id": "k1", "name": "python3", "execution_state": "busy"}],
+    )
+    ins = service.handle_inspect({"action": "kernel", "slot": "s1"})
+    assert ins["kernels"][0]["execution_state"] == "busy"
+
+    # Bootstrap drive must fail fast instead of hanging when the main kernel is busy.
+    from colab_headless_mcp import drive
+
+    monkeypatch.setattr(
+        drive,
+        "mint_ephemeral_rclone_token",
+        lambda remote, conf: drive.EphemeralDriveConfig(
+            remote=remote,
+            sanitized_token='{"access_token":"t"}',
+            scope="drive",
+            raw_access_token="t",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="currently busy"):
+        service.handle_bootstrap_drive({"slot": "s1", "remote": "gdrive"})
+
+    # Switch mock kernel to idle and verify colab_job + CLI inspect/job dispatch.
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=15: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    monkeypatch.setattr(
+        jobs,
+        "get_job_status",
+        lambda _c, _rt, jid, tail_bytes=4096: {"ok": True, "job_id": jid, "status": "running"},
+    )
+    assert cli.main(["inspect", "kernel", "--slot", "s1"], service=service) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "kernel"
+    assert cli.main(["job", "status", "--slot", "s1", "--job-id", "j42"], service=service) == 0
+    assert json.loads(capsys.readouterr().out)["job_id"] == "j42"

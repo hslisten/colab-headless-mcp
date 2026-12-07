@@ -62,17 +62,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--no-keep", action="store_true", help="Delete runtime after execution")
     p_exec.add_argument("--max-continuations", type=int, default=6)
 
-    p_up = sub.add_parser("upload", help="Upload a local file to Colab")
+    p_up = sub.add_parser("upload", help="Upload a local file or directory to Colab")
     p_up.add_argument("--slot", default=None)
     p_up.add_argument("--runtime", default=None)
     p_up.add_argument("--local", required=True)
     p_up.add_argument("--remote", required=True)
+    p_up.add_argument("-r", "--recursive", action="store_true")
 
-    p_dl = sub.add_parser("download", help="Stream-download a file from Colab")
+    p_dl = sub.add_parser("download", help="Stream-download a file or directory from Colab")
     p_dl.add_argument("--slot", default=None)
     p_dl.add_argument("--runtime", default=None)
     p_dl.add_argument("--remote", required=True)
     p_dl.add_argument("--local", required=True)
+    p_dl.add_argument("-r", "--recursive", action="store_true")
+
+    p_ins = sub.add_parser("inspect", help="Non-blocking inspection of kernels, dirs, or log tails")
+    p_ins.add_argument("action", choices=("kernel", "ls", "tail"), default="kernel", nargs="?")
+    p_ins.add_argument("--slot", default=None)
+    p_ins.add_argument("--runtime", default=None)
+    p_ins.add_argument("--remote", default="/content")
+    p_ins.add_argument("--tail-bytes", type=int, default=8192)
+
+    p_job = sub.add_parser("job", help="Manage detached background jobs on Colab")
+    p_job.add_argument("action", choices=("start", "status", "logs", "list", "kill"))
+    p_job.add_argument("--job-id", default=None)
+    p_job.add_argument("--slot", default=None)
+    p_job.add_argument("--runtime", default=None)
+    p_job.add_argument("--spec", default="auto")
+    p_job.add_argument("--code", default="")
+    p_job.add_argument("--file", type=Path, default=None)
+    p_job.add_argument("--workdir", default=None)
+    p_job.add_argument("--tail-bytes", type=int, default=None)
+    p_job.add_argument("--force", action="store_true")
+    p_job.add_argument("script_args", nargs="*")
 
     p_drv = sub.add_parser("bootstrap-drive", help="Bootstrap ephemeral rclone Drive access")
     p_drv.add_argument("--slot", default=None)
@@ -142,6 +164,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
                 "runtime": args.runtime,
                 "local_path": args.local,
                 "remote_path": args.remote,
+                "recursive": bool(args.recursive),
             }
         )
     elif args.command == "download":
@@ -151,8 +174,35 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
                 "runtime": args.runtime,
                 "remote_path": args.remote,
                 "local_path": args.local,
+                "recursive": bool(args.recursive),
             }
         )
+    elif args.command == "inspect":
+        out = svc.handle_inspect(
+            {
+                "action": args.action,
+                "slot": args.slot,
+                "runtime": args.runtime,
+                "remote_path": args.remote,
+                "tail_bytes": args.tail_bytes,
+            }
+        )
+    elif args.command == "job":
+        job_args: dict[str, object] = {
+            "action": args.action,
+            "slot": args.slot,
+            "runtime": args.runtime,
+            "spec": args.spec,
+            "job_id": args.job_id,
+            "code": args.code,
+            "path": str(args.file) if args.file else None,
+            "args": list(args.script_args),
+            "workdir": args.workdir,
+            "force": bool(args.force),
+        }
+        if args.tail_bytes is not None:
+            job_args["tail_bytes"] = args.tail_bytes
+        out = svc.handle_job(job_args)
     elif args.command == "bootstrap-drive":
         out = svc.handle_bootstrap_drive(
             {"slot": args.slot, "spec": args.spec, "remote": args.remote}

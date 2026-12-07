@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 from typing import Any
 
@@ -91,3 +92,44 @@ def test_rpc_recovers_expired_mcp_session_on_404(monkeypatch):
     assert res["text"] == "ok"
     assert methods == ["tools/call", "initialize", "notifications/initialized", "tools/call"]
     assert client._session_id == "fresh-sid"
+
+
+def test_raw_post_recovers_complete_sse_from_incomplete_read_and_raises_on_truncated(monkeypatch):
+    tokens = DummyTokens()
+    client = ColabUpstreamClient(tokens, endpoint="https://example.invalid/mcp")
+
+    class IncompleteResp:
+        status = 200
+
+        def __init__(self, partial: bytes) -> None:
+            self.headers = {"Mcp-Session-Id": "sid-inc"}
+            self._partial = partial
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(self._partial, 100)
+
+        def __enter__(self) -> IncompleteResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    complete_sse = b'data: {"jsonrpc":"2.0","id":"1","result":{"ok":true}}\n'
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda req, timeout=660: IncompleteResp(complete_sse)
+    )
+    status, headers, text = client._raw_post({"jsonrpc": "2.0", "method": "ping"})
+    assert status == 200
+    assert headers["mcp-session-id"] == "sid-inc"
+    assert ColabUpstreamClient.parse_mcp_body(text) == {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "result": {"ok": True},
+    }
+
+    truncated = b'data: {"jsonrpc":"2.0","id":"1","res'
+    monkeypatch.setattr(
+        "urllib.request.urlopen", lambda req, timeout=660: IncompleteResp(truncated)
+    )
+    with pytest.raises(RuntimeError, match="IncompleteRead"):
+        client._raw_post({"jsonrpc": "2.0", "method": "ping"})
