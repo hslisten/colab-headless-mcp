@@ -14,14 +14,13 @@ Headless Colab runtimes provisioned through MCP do not use interactive browser `
 1. **Separate CPU vs GPU workloads**:
    - Provision `cpu_highmem` (or `cpu_best`) for CPU-bound ETL, builds, and single-threaded data processing — never tie up a paid GPU runtime for CPU-only replay/preprocessing.
    - Provision `gpu_best` (or an explicit fallback list like `gpu_h100,gpu_a100_highmem,gpu_a100,gpu_l4`) strictly for GPU training/inference. `colab_ensure_runtime` automatically steps down on capacity/precondition rejections in a single call.
-2. **Bootstrap RAM-only Drive access**:
-   - Call `colab_bootstrap_drive` to install SHA256-verified `rclone` and write a short-lived (~1 h) `access_token` into RAM-only `/dev/shm/.colab_rclone_ephemeral.conf` (`0600`, zero `refresh_token`).
-   - Re-call `colab_bootstrap_drive` every ~45–50 minutes during multi-hour jobs; detached `colab_job` subprocesses pick up the refreshed token live without restarting.
-3. **Stage to NVMe `/tmp`**:
-   - Pull consolidated `.tar` archives or parallel slices (`rclone copy --transfers 16`) from Drive into `/tmp/work`.
+2. **Stage input data (direct upload vs optional Drive staging)**:
+   - **Small/medium local files & code** (no `rclone` needed): transfer directly with `colab_upload` / `colab_download` (`recursive=true` for directories).
+   - **Large Google Drive datasets** *(optional; requires local `rclone` configured with a Drive remote)*: call `colab_bootstrap_drive` to install SHA256-verified `rclone` on Colab and write a short-lived (~1 h) `access_token` into RAM-only `/dev/shm/.colab_rclone_ephemeral.conf` (`0600`, zero `refresh_token`), then pull consolidated `.tar` archives or parallel slices (`rclone copy --transfers 16`) from Drive into `/tmp/work`.
+   - Re-call `colab_bootstrap_drive` every ~45–50 minutes during multi-hour Drive jobs; detached `colab_job` subprocesses pick up the refreshed token live without restarting.
+3. **Compute on NVMe `/tmp` & sync outputs**:
    - Run training or ETL strictly against `/tmp/work` on local NVMe.
-4. **Sync & download**:
-   - Push output artifacts back to Drive via `rclone copy`, or pull files/directories locally with `colab_download` (`recursive=true` for directories).
+   - Push output artifacts back to Drive via `rclone copy` (if using Drive), or pull files/directories locally with `colab_download` (`recursive=true` for directories).
 
 ## 2. Short Interactive Steps vs Long Background Jobs
 

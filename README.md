@@ -11,7 +11,7 @@
 - **Resilient long-running execution (`colab_exec` + `colab_job`)**: `colab_exec` uses 240 s stream windows with automatic `executionId` continuation across proxy drops (`IncompleteRead`, `502`/`504`); `colab_job` launches detached background subprocesses with live unbuffered logs and non-blocking REST status/log inspection so the main Jupyter kernel stays idle and responsive.
 - **Non-blocking runtime introspection (`colab_inspect`)**: check kernel `idle`/`busy` state, list remote directories, and read HTTP `Range` log tails strictly via Jupyter REST APIs — works even while a kernel is busy.
 - **Direct Jupyter file & directory transfer**: 4 MiB chunked binary uploads and streaming atomic downloads via runtime `connectionInfo`, with optional `recursive=true` directory support.
-- **Hot-refreshable RAM-only Google Drive staging**: `colab_bootstrap_drive` mints **only** a short-lived (~1 h) OAuth `access_token` from local `rclone` and writes a mode-`0600` config strictly inside Linux RAM tmpfs (`/dev/shm`), letting long-running `colab_job` subprocesses pick up refreshed tokens live without restarting or writing credentials to disk.
+- **Optional hot-refreshable RAM-only Google Drive staging**: `colab_bootstrap_drive` (optional, requires local `rclone`) mints **only** a short-lived (~1 h) OAuth `access_token` and writes a mode-`0600` config strictly inside Linux RAM tmpfs (`/dev/shm`), letting long-running `colab_job` subprocesses pick up refreshed tokens live without restarting or writing credentials to disk. All other 11 tools work with zero external binaries.
 - **Allowlist-only secret injection & JWT redaction**: `colab_inject_secret` forwards only operator-allowlisted `0600` secret files or environment variables into Colab kernel RAM, and `colab_status` / `colab_list` / error handlers automatically redact proxy JWTs, OAuth tokens, and injected secrets.
 
 ---
@@ -92,6 +92,12 @@ If you already have `gcloud` Application Default Credentials with `colaboratory`
 colab-headless-mcp auth --set-project <YOUR_GCP_PROJECT_ID>
 ```
 
+### Optional: Google Drive Staging (`rclone`)
+
+`rclone` is **optional** and **not required** for core usage. Eleven of the twelve tools — including GPU/TPU/CPU provisioning, `colab_exec`, `colab_job`, `colab_inspect`, direct `colab_upload` / `colab_download`, and `colab_inject_secret` — work out of the box with zero external binaries.
+
+Only `colab_bootstrap_drive` uses a locally installed [`rclone`](https://rclone.org/) binary with a configured Google Drive remote (for example, created via `rclone config` as `gdrive`) so it can refresh and forward **only** a short-lived (~1 h) `access_token` into Colab RAM tmpfs (`/dev/shm`) for high-throughput Drive ↔ Colab NVMe staging. If you transfer data directly from your local machine, use `colab_upload` / `colab_download` instead and skip `rclone` completely.
+
 ---
 
 ## Connecting Your MCP Client
@@ -158,7 +164,7 @@ Or zero-install with `uvx`:
 | `colab_run_script` | Execute a local `.py` file as `__main__` on Colab and remove the temp file on exit |
 | `colab_upload` | Upload local files (or directories with `recursive=true`) directly to Colab via 4 MiB Jupyter chunks |
 | `colab_download` | Stream-download files (or directories with `recursive=true`) from Colab atomically via staging `.part` files |
-| `colab_bootstrap_drive` | Install SHA256-verified `rclone` on Colab and hot-refresh a short-lived (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) |
+| `colab_bootstrap_drive` | *(Optional; requires local `rclone`)* Install SHA256-verified `rclone` on Colab and hot-refresh a short-lived (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) |
 | `colab_inject_secret` | Inject an operator-allowlisted secret into Colab kernel RAM without exposing values in prompts or logs |
 | `colab_list` | List sanitized active Colab runtimes alongside local slots (`uptime_minutes`, `kernel_state`) |
 | `colab_delete` | Destroy a runtime immediately to stop compute-unit billing |
