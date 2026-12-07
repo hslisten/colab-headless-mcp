@@ -25,6 +25,7 @@ class MockUpstreamClient:
         self.http_502_first_exec = False
         self.error_timeout_first_exec = False
         self.exec_attempts = 0
+        self.runtime_counter = 0
         self.fail_next_exec_with_secret: str | None = None
         self.fail_specs: set[str] = set()
         self.eligible_specs: list[dict[str, Any]] = [
@@ -78,7 +79,13 @@ class MockUpstreamClient:
                         "structured": None,
                         "is_error": True,
                     }
-            return {"text": "", "structured": {"name": "runtimes/rt-demo"}, "is_error": False}
+            self.runtime_counter += 1
+            rt_name = (
+                "runtimes/rt-demo"
+                if self.runtime_counter == 1
+                else f"runtimes/rt-demo-{self.runtime_counter}"
+            )
+            return {"text": "", "structured": {"name": rt_name}, "is_error": False}
         if name == "create_session":
             return {
                 "text": "",
@@ -172,11 +179,13 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
         assert spec_name in ensure_desc
     assert "max_continuations" in tools["colab_run_script"]["inputSchema"]["properties"]
 
-    assert responses[3]["id"] == 4
-    assert responses[3]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
-    assert responses[4]["result"]["isError"] is True
-    assert responses[5]["error"]["code"] == -32601
-    assert responses[6]["error"]["code"] == -32700
+    by_id = {r["id"]: r for r in responses if r.get("id") is not None}
+    assert by_id[4]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
+    assert by_id[5]["result"]["isError"] is True
+    assert by_id[6]["error"]["code"] == -32601
+    parse_errors = [r for r in responses if r.get("id") is None]
+    assert len(parse_errors) == 1
+    assert parse_errors[0]["error"]["code"] == -32700
 
 
 def test_exec_continuation_and_ephemeral_keep_false(tmp_path: Path):
@@ -307,10 +316,11 @@ def test_ensure_runtime_auto_falls_back_on_precondition_failure(tmp_path: Path):
 def test_status_and_list_redact_runtime_jwt_and_enrich_slots(tmp_path: Path, monkeypatch):
     service, client = _make_service(tmp_path)
     secret_jwt = "eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJncHUtbDQifQ.SignatureSecretXYZ"
+    ensured = service.handle_ensure_runtime({"slot": "g1", "spec": "gpu_l4"})
     client.active_runtimes_payload = {
         "runtimes": [
             {
-                "name": "runtimes/rt-demo",
+                "name": ensured["runtime"],
                 "connectionInfo": {
                     "url": "https://rt-demo.colab.dev",
                     "token": secret_jwt,
@@ -324,17 +334,27 @@ def test_status_and_list_redact_runtime_jwt_and_enrich_slots(tmp_path: Path, mon
         "list_kernels",
         lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
     )
-    service.handle_ensure_runtime({"slot": "g1", "spec": "gpu_l4"})
 
     st = service.handle_status({})
     assert st["active_runtimes"]["runtimes"][0]["connectionInfo"]["token"] == "[REDACTED]"
     assert secret_jwt not in json.dumps(st)
     assert st["managed_state"]["slots"]["g1"]["kernel_state"] == "idle"
+    assert st["managed_state"]["slots"]["g1"]["stale"] is False
     assert "uptime_minutes" in st["managed_state"]["slots"]["g1"]
 
     ls = service.handle_list({})
     assert ls["active_runtimes"]["runtimes"][0]["connectionInfo"]["token"] == "[REDACTED]"
     assert ls["managed_state"]["slots"]["g1"]["kernel_state"] == "idle"
+
+    # Reclaimed runtime disappears from active_runtimes -> flagged stale and pruned on request.
+    client.active_runtimes_payload = {"runtimes": []}
+    stale_ls = service.handle_list({})
+    assert stale_ls["managed_state"]["slots"]["g1"]["stale"] is True
+    assert stale_ls["managed_state"]["slots"]["g1"]["kernel_state"] == "terminated"
+
+    pruned = service.handle_list({"prune_stale": True})
+    assert pruned["pruned_slots"] == ["g1"]
+    assert pruned["managed_state"]["slots"] == {}
 
 
 def test_inspect_job_and_busy_drive_fast_fail(tmp_path: Path, monkeypatch, capsys):
@@ -380,3 +400,153 @@ def test_inspect_job_and_busy_drive_fast_fail(tmp_path: Path, monkeypatch, capsy
     assert json.loads(capsys.readouterr().out)["action"] == "kernel"
     assert cli.main(["job", "status", "--slot", "s1", "--job-id", "j42"], service=service) == 0
     assert json.loads(capsys.readouterr().out)["job_id"] == "j42"
+
+
+def test_job_kill_targets_explicit_runtime_without_spawning_new_vm(tmp_path: Path, monkeypatch):
+    service, client = _make_service(tmp_path)
+    first = service.handle_ensure_runtime({"slot": "s1", "spec": "cpu"})
+    second = service.handle_ensure_runtime({"slot": "s2", "spec": "gpu_l4"})
+    create_count_before = sum(1 for name, _ in client.calls if name == "create_runtime")
+
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+
+    killed = service.handle_job({"action": "kill", "runtime": second["runtime"], "job_id": "j9"})
+    assert killed["ok"] is True
+    assert killed["runtime"] == second["runtime"]
+    assert killed["runtime"] != first["runtime"]
+    assert sum(1 for name, _ in client.calls if name == "create_runtime") == create_count_before
+    exec_calls = [args for name, args in client.calls if name == "execute_code"]
+    assert exec_calls[-1]["session"] == second["session"]
+
+    # Busy kernel must fast-fail kill with interrupt guidance.
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "busy"}],
+    )
+    with pytest.raises(RuntimeError, match="interrupt"):
+        service.handle_job({"action": "kill", "runtime": second["runtime"], "job_id": "j9"})
+
+
+def test_mcp_stdio_server_dispatches_tool_calls_concurrently(tmp_path: Path):
+    import threading
+    import time
+
+    service, _ = _make_service(tmp_path)
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    def slow_tool(_args: dict[str, Any]) -> dict[str, Any]:
+        # Both concurrent calls MUST reach the barrier together; sequential dispatch would deadlock.
+        barrier.wait()
+        return {"ok": True, "ts": time.monotonic()}
+
+    req_lines = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": "c1",
+                "method": "tools/call",
+                "params": {"name": "colab_list", "arguments": {}},
+            }
+        ),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": "c2",
+                "method": "tools/call",
+                "params": {"name": "colab_list", "arguments": {}},
+            }
+        ),
+    ]
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    server = McpStdioServer(
+        service=service,
+        stdin=io.StringIO("\n".join(req_lines) + "\n"),
+        stdout=out_stream,
+        stderr=err_stream,
+        max_workers=4,
+    )
+    server._tools["colab_list"]["handler"] = slow_tool
+    server.serve_forever()
+
+    responses = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
+    assert {r["id"] for r in responses} == {"c1", "c2"}
+    assert all(r["result"]["structuredContent"]["ok"] is True for r in responses)
+
+
+def test_cli_inspect_interrupt_restart_and_offset_logs(tmp_path: Path, monkeypatch, capsys):
+    service, _ = _make_service(tmp_path)
+    service.handle_ensure_runtime({"slot": "g1", "spec": "cpu"})
+
+    monkeypatch.setattr(
+        jupyter,
+        "interrupt_kernel",
+        lambda _c, rt, kernel_id=None: {
+            "ok": True,
+            "runtime": rt,
+            "action": "interrupt",
+            "kernel_id": kernel_id or "k1",
+        },
+    )
+    monkeypatch.setattr(
+        jupyter,
+        "restart_kernel",
+        lambda _c, rt, kernel_id=None: {
+            "ok": True,
+            "runtime": rt,
+            "action": "restart",
+            "kernel_id": kernel_id or "k1",
+        },
+    )
+    monkeypatch.setattr(
+        jupyter,
+        "read_remote_range",
+        lambda _c, _rt, path, offset=0, max_bytes=8192: {
+            "ok": True,
+            "remote_path": path,
+            "offset": offset,
+            "next_offset": offset + 4,
+            "total_bytes": offset + 4,
+            "returned_bytes": 4,
+            "eof": True,
+            "truncated": False,
+            "text": "next",
+        },
+    )
+
+    assert cli.main(["inspect", "interrupt", "--slot", "g1"], service=service) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "interrupt"
+
+    assert (
+        cli.main(["inspect", "restart", "--slot", "g1", "--kernel-id", "k9"], service=service) == 0
+    )
+    out_restart = json.loads(capsys.readouterr().out)
+    assert out_restart["action"] == "restart"
+    assert out_restart["kernel_id"] == "k9"
+
+    assert (
+        cli.main(
+            ["inspect", "tail", "--slot", "g1", "--remote", "/tmp/a.log", "--offset", "10"],
+            service=service,
+        )
+        == 0
+    )
+    out_tail = json.loads(capsys.readouterr().out)
+    assert out_tail["offset"] == 10
+    assert out_tail["next_offset"] == 14
+
+    assert (
+        cli.main(
+            ["job", "logs", "--slot", "g1", "--job-id", "j1", "--offset", "20"],
+            service=service,
+        )
+        == 0
+    )
+    out_logs = json.loads(capsys.readouterr().out)
+    assert out_logs["offset"] == 20
+    assert out_logs["next_offset"] == 24

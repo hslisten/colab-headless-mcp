@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -27,6 +28,7 @@ class ColabUpstreamClient:
         self._tokens = tokens
         self._endpoint = endpoint
         self._session_id: str | None = None
+        self._session_lock = threading.RLock()
 
     def _raw_post(
         self,
@@ -42,8 +44,10 @@ class ColabUpstreamClient:
         }
         if quota_project:
             headers["X-Goog-User-Project"] = quota_project
-        if self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        with self._session_lock:
+            session_id = self._session_id
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
 
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self._endpoint, data=body, headers=headers, method="POST")
@@ -122,7 +126,8 @@ class ColabUpstreamClient:
         status, resp_headers, text = self._raw_post(payload, timeout_s=timeout_s)
         sid = resp_headers.get("mcp-session-id")
         if sid:
-            self._session_id = sid
+            with self._session_lock:
+                self._session_id = sid
 
         if status == 401 and not _retried_auth:
             self._tokens.invalidate()
@@ -135,14 +140,15 @@ class ColabUpstreamClient:
                 _retried_session=_retried_session,
             )
 
+        with self._session_lock:
+            has_session = bool(self._session_id)
         if (
             status in (400, 404)
-            and self._session_id
+            and has_session
             and not _retried_session
             and method != "initialize"
         ):
-            self._session_id = None
-            self.ensure_initialized()
+            self.ensure_initialized(force=True)
             return self.rpc(
                 method,
                 params,
@@ -158,20 +164,22 @@ class ColabUpstreamClient:
             return None
         return self.parse_mcp_body(text)
 
-    def ensure_initialized(self) -> None:
-        if self._session_id:
-            return
-        self.rpc(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": SERVER_NAME, "version": __version__},
-            },
-            timeout_s=60,
-        )
-        with contextlib.suppress(Exception):
-            self.rpc("notifications/initialized", {}, notify=True, timeout_s=30)
+    def ensure_initialized(self, *, force: bool = False) -> None:
+        with self._session_lock:
+            if self._session_id and not force:
+                return
+            self._session_id = None
+            self.rpc(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": SERVER_NAME, "version": __version__},
+                },
+                timeout_s=60,
+            )
+            with contextlib.suppress(Exception):
+                self.rpc("notifications/initialized", {}, notify=True, timeout_s=30)
 
     def call_tool(
         self,

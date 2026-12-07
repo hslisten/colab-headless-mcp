@@ -31,11 +31,13 @@ Headless Colab runtimes provisioned through MCP do not use interactive browser `
   - Keeps the main Jupyter kernel **idle** so you can monitor progress (`colab_job(action="status")` / `action="logs"`), inspect files (`colab_inspect(action="ls")` / `"tail"`), check GPU/RAM, and hot-refresh the Drive token via `colab_bootstrap_drive` at any time.
   - Note on Colab idle reclamation: during multi-hour detached jobs, send a brief heartbeat (`colab_exec("print('keepalive')")`) every ~15–20 minutes so Colab recognizes the runtime as active.
 
-## 3. Non-Blocking Observability
+## 3. Non-Blocking Observability & Kernel Rescue
 
 - Never guess if a kernel is stuck or queue another blocking `colab_exec` behind a busy kernel:
   - Call `colab_inspect(action="kernel", slot=...)` (returns `idle`/`busy` in < 1 s via Jupyter REST).
-  - Call `colab_inspect(action="ls", remote_path="/tmp/work", slot=...)` or `colab_inspect(action="tail", remote_path="/tmp/...", slot=...)` to check disk outputs and logs without touching the Python kernel.
+  - Call `colab_inspect(action="ls", remote_path="/tmp/work", slot=...)` or `colab_inspect(action="tail", remote_path="/tmp/...", offset=..., slot=...)` to check disk outputs and stream incremental logs without touching the Python kernel.
+  - If a `colab_exec` cell hangs or infinite-loops, rescue it with `colab_inspect(action="interrupt", slot=...)` (or `action="restart"`) without destroying the VM or losing staged `/tmp` data.
+  - For detached `colab_job` runs, pass `offset=<prev next_offset>` to `colab_job(action="logs")` for incremental log polling, and watch for `status="stalled"` (missing supervisor heartbeat after OOM or runtime reset).
 
 ## 4. Secret Isolation & Compute-Unit Hygiene
 

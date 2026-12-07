@@ -2,6 +2,20 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Concurrent MCP stdio dispatch**: `McpStdioServer` now executes `tools/call` requests concurrently on a bounded `ThreadPoolExecutor` with lock-protected stdout writes, backed by thread-safe `ColabUpstreamClient` session initialization (`RLock`), enabling parallel multi-slot operations and live `colab_inspect` checks while another slot executes.
+- **Non-blocking kernel rescue (`colab_inspect` `interrupt` & `restart`)**: send `POST /api/kernels/<id>/interrupt` or `/restart` via Jupyter REST without destroying the Colab VM or losing `/tmp` NVMe cache.
+- **Supervisor heartbeat & OOM/stall detection (`colab_job`)**: the detached `runner.py` supervisor refreshes `heartbeat_at` every 15 s; `status` and `list` flag jobs with stale heartbeats (>60 s) as `stalled` with a diagnostic `stale_warning`.
+- **Incremental log streaming (`offset` cursor)**: `colab_job(action="logs")` and `colab_inspect(action="tail")` support an optional `offset` byte cursor returning `next_offset` and `eof` for clean incremental polling.
+- **Recursive upload exclusions & transfer retries**: `colab_upload(recursive=true)` skips `.git`, `__pycache__`, `.venv`, `node_modules`, `*.pyc`, and `.DS_Store` by default (customizable via `exclude` / `--no-default-excludes`), and Jupyter upload/download calls automatically retry transient `429`/`502`/`503`/`504` and network errors with exponential backoff.
+- **Stale slot detection & pruning**: `colab_status` and `colab_list` cross-check managed slots against server `active_runtimes`, marking reclaimed slots `stale: true` / `kernel_state: "terminated"` without wasted probes, and `colab_list(prune_stale=true)` (CLI `list --prune-stale`) cleans dead entries.
+- **Cross-platform CI**: expanded GitHub Actions matrix to run `ubuntu-latest` (Python 3.10–3.13), `macos-latest`, and `windows-latest`.
+
+### Fixed
+- **`colab_job(action="kill")` explicit `runtime=` targeting**: `kill` now resolves or creates a session directly on the targeted `runtime` instead of falling back to `ensure_runtime_and_session` (which could hit the wrong slot or spawn a new VM), and checks for a busy main kernel before executing.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

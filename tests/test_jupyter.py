@@ -213,15 +213,28 @@ def test_list_kernels_list_dir_and_tail_range_handling(monkeypatch):
 
 
 def test_upload_and_download_directory_recursive(tmp_path: Path, monkeypatch):
+    import os
+
     src_dir = tmp_path / "pkg"
     (src_dir / "sub").mkdir(parents=True)
+    (src_dir / ".git").mkdir()
+    (src_dir / "__pycache__").mkdir()
     (src_dir / "a.txt").write_bytes(b"hello")
     (src_dir / "sub" / "b.bin").write_bytes(b"world!")
+    (src_dir / ".git" / "config").write_text("ignored", encoding="utf-8")
+    (src_dir / "__pycache__" / "x.pyc").write_bytes(b"\x00\x01")
 
     uploaded: dict[str, bytes] = {}
 
     def fake_upload_req(
-        url: str, token: str, *, method: str = "GET", json_body=None, timeout_s=300
+        url: str,
+        token: str,
+        *,
+        method: str = "GET",
+        json_body=None,
+        timeout_s=300,
+        retries: int = 3,
+        _retry_delay_s: float = 0.5,
     ):
         if method == "PUT" and (json_body or {}).get("type") == "file":
             rel = url.rsplit("/api/contents/", 1)[1]
@@ -235,23 +248,52 @@ def test_upload_and_download_directory_recursive(tmp_path: Path, monkeypatch):
         str(src_dir),
         "remote_pkg",
     )
-    assert res == {"ok": True, "remote_path": "/content/remote_pkg", "files": 2, "bytes": 11}
+    assert res == {
+        "ok": True,
+        "remote_path": "/content/remote_pkg",
+        "files": 2,
+        "skipped": 2,
+        "bytes": 11,
+    }
     assert uploaded == {
         "content/remote_pkg/a.txt": b"hello",
         "content/remote_pkg/sub/b.bin": b"world!",
     }
 
-    # Symlink escaping source root must be rejected.
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
-    (src_dir / "escape.txt").symlink_to(outside)
-    with pytest.raises(ValueError, match="symlink outside source root"):
-        jupyter.upload_directory(
-            FakeClient(),  # type: ignore[arg-type]
-            "runtimes/r1",
-            str(src_dir),
-            "remote_pkg",
-        )
+    # Passing exclude=[] disables default excludes.
+    uploaded_all: dict[str, bytes] = {}
+
+    def fake_upload_all(
+        url: str, token: str, *, method: str = "GET", json_body=None, timeout_s=300, **_kw
+    ):
+        if method == "PUT" and (json_body or {}).get("type") == "file":
+            rel = url.rsplit("/api/contents/", 1)[1]
+            uploaded_all[rel] = base64.b64decode(json_body["content"])
+        return 201, b"{}"
+
+    monkeypatch.setattr(jupyter, "_jupyter_request", fake_upload_all)
+    res_all = jupyter.upload_directory(
+        FakeClient(),  # type: ignore[arg-type]
+        "runtimes/r1",
+        str(src_dir),
+        "remote_pkg",
+        exclude=[],
+    )
+    assert res_all["files"] == 4
+    assert res_all["skipped"] == 0
+
+    # Symlink escaping source root must be rejected (POSIX).
+    if os.name == "posix":
+        outside = tmp_path / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        (src_dir / "escape.txt").symlink_to(outside)
+        with pytest.raises(ValueError, match="symlink outside source root"):
+            jupyter.upload_directory(
+                FakeClient(),  # type: ignore[arg-type]
+                "runtimes/r1",
+                str(src_dir),
+                "remote_pkg",
+            )
 
     # Recursive directory download via Contents + Files.
     tree = {
@@ -307,3 +349,132 @@ def test_upload_and_download_directory_recursive(tmp_path: Path, monkeypatch):
     assert dl["bytes"] == 11
     assert (dest_dir / "a.txt").read_bytes() == b"hello"
     assert (dest_dir / "sub" / "b.bin").read_bytes() == b"world!"
+
+
+def test_interrupt_restart_kernel_and_read_remote_range(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    def fake_req(url: str, token: str, *, method: str = "GET", **_kw):
+        calls.append((method, url))
+        if url.endswith("/api/kernels"):
+            return 200, json.dumps(
+                [
+                    {"id": "k-idle", "execution_state": "idle"},
+                    {"id": "k-busy", "execution_state": "busy"},
+                ]
+            ).encode()
+        if url.endswith("/interrupt"):
+            return 204, b""
+        if url.endswith("/restart"):
+            return 200, b"{}"
+        return 404, b"not found"
+
+    monkeypatch.setattr(jupyter, "_jupyter_request", fake_req)
+
+    # Interrupt prefers busy kernel automatically.
+    inter = jupyter.interrupt_kernel(FakeClient(), "runtimes/r1")  # type: ignore[arg-type]
+    assert inter["ok"] is True
+    assert inter["kernel_id"] == "k-busy"
+
+    # Restart targets explicit kernel_id.
+    rest = jupyter.restart_kernel(
+        FakeClient(),  # type: ignore[arg-type]
+        "runtimes/r1",
+        kernel_id="k-idle",
+    )
+    assert rest["ok"] is True
+    assert rest["kernel_id"] == "k-idle"
+
+    with pytest.raises(ValueError, match="Invalid kernel_id"):
+        jupyter.interrupt_kernel(
+            FakeClient(),  # type: ignore[arg-type]
+            "runtimes/r1",
+            kernel_id="../bad",
+        )
+
+    # Incremental forward range read (206 then 416 at EOF).
+    class PartialResp:
+        status = 206
+
+        def __init__(self, chunk: bytes, total: int, start: int) -> None:
+            self._chunk = chunk
+            self.headers = {"Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{total}"}
+
+        def read(self) -> bytes:
+            return self._chunk
+
+        def __enter__(self) -> PartialResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(
+        jupyter.urllib.request,
+        "urlopen",
+        lambda req, timeout=30: PartialResp(b"line2\n", total=12, start=6),
+    )
+    chunk = jupyter.read_remote_range(
+        FakeClient(),  # type: ignore[arg-type]
+        "runtimes/r1",
+        "/tmp/job.log",
+        offset=6,
+        max_bytes=16,
+    )
+    assert chunk["offset"] == 6
+    assert chunk["next_offset"] == 12
+    assert chunk["eof"] is True
+    assert chunk["text"] == "line2\n"
+
+    def fake_eof_416(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            416,
+            "Range Not Satisfiable",
+            {"Content-Range": "bytes */12"},
+            io.BytesIO(),
+        )
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", fake_eof_416)
+    at_eof = jupyter.read_remote_range(
+        FakeClient(),  # type: ignore[arg-type]
+        "runtimes/r1",
+        "/tmp/job.log",
+        offset=12,
+        max_bytes=16,
+    )
+    assert at_eof["returned_bytes"] == 0
+    assert at_eof["next_offset"] == 12
+    assert at_eof["eof"] is True
+
+
+def test_jupyter_request_retries_on_transient_502(monkeypatch):
+    monkeypatch.setattr(jupyter.time, "sleep", lambda _s: None)
+    attempts = 0
+
+    class OkResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> OkResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def flaky_urlopen(req, timeout=30):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"upstream 502")
+            )
+        return OkResp()
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", flaky_urlopen)
+    status, body = jupyter._jupyter_request("https://jupyter.invalid/api/kernels", "tok")
+    assert status == 200
+    assert body == b'{"ok":true}'
+    assert attempts == 2

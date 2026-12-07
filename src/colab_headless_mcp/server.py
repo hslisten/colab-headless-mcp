@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import sys
+import threading
 from typing import Any, TextIO
 
 from colab_headless_mcp import __version__
@@ -21,16 +23,21 @@ class McpStdioServer:
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
         stderr: TextIO | None = None,
+        max_workers: int = 8,
     ) -> None:
         self._service = ColabService() if service is None else service
         self._tools = self._service.tool_registry()
         self._stdin = sys.stdin if stdin is None else stdin
         self._stdout = sys.stdout if stdout is None else stdout
         self._stderr = sys.stderr if stderr is None else stderr
+        self._max_workers = max(1, int(max_workers))
+        self._write_lock = threading.Lock()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        self._stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._stdout.flush()
+        encoded = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            self._stdout.write(encoded)
+            self._stdout.flush()
 
     def handle_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single parsed JSON-RPC 2.0 request and return a response or None."""
@@ -49,7 +56,7 @@ class McpStdioServer:
                 },
             }
 
-        if method == "notifications/initialized":
+        if method in ("notifications/initialized", "notifications/cancelled"):
             return None
 
         if method == "ping":
@@ -108,34 +115,52 @@ class McpStdioServer:
             }
         return None
 
+    def _dispatch_message(self, message: dict[str, Any]) -> None:
+        response = self.handle_message(message)
+        if response is not None:
+            self._send(response)
+
     def serve_forever(self) -> None:
         self._stderr.write(f"{SERVER_NAME} {__version__} stdio MCP server ready\n")
         self._stderr.flush()
 
-        for raw_line in self._stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError as exc:
-                self._send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": f"Parse error: {exc.msg}"},
-                    }
-                )
-                continue
-            if not isinstance(parsed, dict):
-                self._send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32600, "message": "Invalid Request: expected object"},
-                    }
-                )
-                continue
-            response = self.handle_message(parsed)
-            if response is not None:
-                self._send(response)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="colab-mcp",
+        ) as executor:
+            pending: list[concurrent.futures.Future[None]] = []
+            for raw_line in self._stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc.msg}"},
+                        }
+                    )
+                    continue
+                if not isinstance(parsed, dict):
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": "Invalid Request: expected object",
+                            },
+                        }
+                    )
+                    continue
+                if parsed.get("method") == "tools/call":
+                    pending = [f for f in pending if not f.done()]
+                    pending.append(executor.submit(self._dispatch_message, parsed))
+                else:
+                    self._dispatch_message(parsed)
+
+            for fut in pending:
+                fut.result()

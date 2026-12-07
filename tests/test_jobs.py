@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 import time
@@ -26,6 +27,18 @@ def test_validate_job_id_rejects_traversal_and_shell_chars():
             jobs.validate_job_id(bad)
 
 
+def test_generated_job_start_and_kill_code_parses_cleanly():
+    start_code = jobs.build_job_start_code(
+        "demo-job",
+        "print('hello')",
+        script_args=["--alpha", "1"],
+    )
+    ast.parse(start_code)
+    kill_code = jobs.build_job_kill_code("demo-job", force=False)
+    ast.parse(kill_code)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
 def test_generated_job_start_and_kill_code_runs_end_to_end_locally(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
     start_code = jobs.build_job_start_code(
@@ -47,6 +60,7 @@ def test_generated_job_start_and_kill_code_runs_end_to_end_locally(tmp_path: Pat
     initial = json.loads(proc.stdout.strip())
     assert initial["job_id"] == "demo-job"
     assert initial["pid"] > 0
+    assert isinstance(initial.get("heartbeat_at"), float)
 
     meta_file = Path(initial["meta_path"])
     log_file = Path(initial["log_path"])
@@ -108,3 +122,53 @@ def test_get_job_status_logs_and_list_are_non_blocking_rest(monkeypatch):
     listed = jobs.list_jobs(FakeClient(), "runtimes/r1")  # type: ignore[arg-type]
     assert len(listed["jobs"]) == 1
     assert listed["jobs"][0]["job_id"] == "j1"
+
+    # Incremental log reading with offset uses read_remote_range.
+    monkeypatch.setattr(
+        jupyter,
+        "read_remote_range",
+        lambda client, rt, path, offset=0, max_bytes=16384: {
+            "ok": True,
+            "remote_path": path,
+            "offset": offset,
+            "next_offset": offset + 5,
+            "total_bytes": offset + 5,
+            "returned_bytes": 5,
+            "eof": True,
+            "truncated": False,
+            "text": "delta",
+        },
+    )
+    inc = jobs.get_job_logs(FakeClient(), "runtimes/r1", "j1", offset=12)  # type: ignore[arg-type]
+    assert inc["offset"] == 12
+    assert inc["next_offset"] == 17
+    assert inc["text"] == "delta"
+
+
+def test_annotate_job_meta_flags_stale_heartbeat_as_stalled():
+    now = 1_000_000.0
+    healthy = jobs.annotate_job_meta(
+        {
+            "job_id": "ok",
+            "status": "running",
+            "started_at": now - 100.0,
+            "heartbeat_at": now - 10.0,
+        },
+        now=now,
+    )
+    assert healthy["status"] == "running"
+    assert healthy["heartbeat_age_s"] == 10.0
+    assert "stale_warning" not in healthy
+
+    stalled = jobs.annotate_job_meta(
+        {
+            "job_id": "oom",
+            "status": "running",
+            "started_at": now - 300.0,
+            "heartbeat_at": now - 120.0,
+        },
+        now=now,
+    )
+    assert stalled["status"] == "stalled"
+    assert stalled["heartbeat_age_s"] == 120.0
+    assert "OOM" in stalled["stale_warning"]

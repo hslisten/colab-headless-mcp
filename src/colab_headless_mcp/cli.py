@@ -47,7 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("status", help="Show Colab subscription tier, eligible specs, and runtimes")
-    sub.add_parser("list", help="List active Colab runtimes and local managed slots")
+    p_list = sub.add_parser("list", help="List active Colab runtimes and local managed slots")
+    p_list.add_argument(
+        "--prune-stale",
+        action="store_true",
+        help="Remove dead/reclaimed local slots missing from active runtimes",
+    )
 
     p_ens = sub.add_parser("ensure", help="Provision or reuse a Colab runtime and kernel session")
     p_ens.add_argument("--slot", default=None)
@@ -68,6 +73,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--local", required=True)
     p_up.add_argument("--remote", required=True)
     p_up.add_argument("-r", "--recursive", action="store_true")
+    p_up.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="Glob or directory name to exclude on recursive upload (repeatable)",
+    )
+    p_up.add_argument(
+        "--no-default-excludes",
+        action="store_true",
+        help="Disable default recursive upload excludes (.git, __pycache__, .venv, ...)",
+    )
 
     p_dl = sub.add_parser("download", help="Stream-download a file or directory from Colab")
     p_dl.add_argument("--slot", default=None)
@@ -76,12 +92,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--local", required=True)
     p_dl.add_argument("-r", "--recursive", action="store_true")
 
-    p_ins = sub.add_parser("inspect", help="Non-blocking inspection of kernels, dirs, or log tails")
-    p_ins.add_argument("action", choices=("kernel", "ls", "tail"), default="kernel", nargs="?")
+    p_ins = sub.add_parser("inspect", help="Non-blocking inspection and kernel control")
+    p_ins.add_argument(
+        "action",
+        choices=("kernel", "ls", "tail", "interrupt", "restart"),
+        default="kernel",
+        nargs="?",
+    )
     p_ins.add_argument("--slot", default=None)
     p_ins.add_argument("--runtime", default=None)
     p_ins.add_argument("--remote", default="/content")
     p_ins.add_argument("--tail-bytes", type=int, default=8192)
+    p_ins.add_argument("--offset", type=int, default=None)
+    p_ins.add_argument("--kernel-id", default=None)
 
     p_job = sub.add_parser("job", help="Manage detached background jobs on Colab")
     p_job.add_argument("action", choices=("start", "status", "logs", "list", "kill"))
@@ -93,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_job.add_argument("--file", type=Path, default=None)
     p_job.add_argument("--workdir", default=None)
     p_job.add_argument("--tail-bytes", type=int, default=None)
+    p_job.add_argument("--offset", type=int, default=None)
     p_job.add_argument("--force", action="store_true")
     p_job.add_argument("script_args", nargs="*")
 
@@ -141,7 +165,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
     if args.command == "status":
         out = svc.handle_status({})
     elif args.command == "list":
-        out = svc.handle_list({})
+        out = svc.handle_list({"prune_stale": bool(args.prune_stale)})
     elif args.command == "ensure":
         out = svc.handle_ensure_runtime(
             {"slot": args.slot, "spec": args.spec, "new_session": args.new_session}
@@ -158,15 +182,18 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             }
         )
     elif args.command == "upload":
-        out = svc.handle_upload(
-            {
-                "slot": args.slot,
-                "runtime": args.runtime,
-                "local_path": args.local,
-                "remote_path": args.remote,
-                "recursive": bool(args.recursive),
-            }
-        )
+        upload_args: dict[str, object] = {
+            "slot": args.slot,
+            "runtime": args.runtime,
+            "local_path": args.local,
+            "remote_path": args.remote,
+            "recursive": bool(args.recursive),
+        }
+        if args.no_default_excludes:
+            upload_args["exclude"] = list(args.exclude or [])
+        elif args.exclude is not None:
+            upload_args["exclude"] = list(args.exclude)
+        out = svc.handle_upload(upload_args)
     elif args.command == "download":
         out = svc.handle_download(
             {
@@ -178,15 +205,17 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             }
         )
     elif args.command == "inspect":
-        out = svc.handle_inspect(
-            {
-                "action": args.action,
-                "slot": args.slot,
-                "runtime": args.runtime,
-                "remote_path": args.remote,
-                "tail_bytes": args.tail_bytes,
-            }
-        )
+        inspect_args: dict[str, object] = {
+            "action": args.action,
+            "slot": args.slot,
+            "runtime": args.runtime,
+            "remote_path": args.remote,
+            "tail_bytes": args.tail_bytes,
+            "kernel_id": args.kernel_id,
+        }
+        if args.offset is not None:
+            inspect_args["offset"] = args.offset
+        out = svc.handle_inspect(inspect_args)
     elif args.command == "job":
         job_args: dict[str, object] = {
             "action": args.action,
@@ -202,6 +231,8 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
         }
         if args.tail_bytes is not None:
             job_args["tail_bytes"] = args.tail_bytes
+        if args.offset is not None:
+            job_args["offset"] = args.offset
         out = svc.handle_job(job_args)
     elif args.command == "bootstrap-drive":
         out = svc.handle_bootstrap_drive(

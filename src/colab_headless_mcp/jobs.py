@@ -15,6 +15,8 @@ from colab_headless_mcp.client import ColabUpstreamClient
 
 JOBS_ROOT = "/tmp/colab-jobs"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+HEARTBEAT_INTERVAL_S = 15.0
+STALE_HEARTBEAT_THRESHOLD_S = 60.0
 
 
 def validate_job_id(job_id: str) -> str:
@@ -51,7 +53,7 @@ def build_job_start_code(
     cwd_val = str(workdir).strip() if workdir else ""
 
     runner_source = (
-        "import json, os, signal, subprocess, sys, time\n"
+        "import json, os, signal, subprocess, sys, threading, time\n"
         "job_dir = sys.argv[1]\n"
         "script_path = sys.argv[2]\n"
         "meta_path = os.path.join(job_dir, 'meta.json')\n"
@@ -59,17 +61,20 @@ def build_job_start_code(
         "job_id = os.path.basename(job_dir)\n"
         "cwd = sys.argv[3] or None\n"
         "child_args = json.loads(sys.argv[4])\n"
+        "meta_lock = threading.Lock()\n"
         "\n"
         "def write_meta(payload):\n"
-        "    tmp = meta_path + '.tmp'\n"
-        "    with open(tmp, 'w', encoding='utf-8') as fh:\n"
-        "        json.dump(payload, fh, indent=2)\n"
-        "    os.replace(tmp, meta_path)\n"
+        "    with meta_lock:\n"
+        "        tmp = meta_path + '.tmp'\n"
+        "        with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "            json.dump(payload, fh, indent=2)\n"
+        "        os.replace(tmp, meta_path)\n"
         "\n"
         "started_at = time.time()\n"
         "env = os.environ.copy()\n"
         "env['PYTHONUNBUFFERED'] = '1'\n"
         "killed = {'flag': False}\n"
+        "stop_hb = threading.Event()\n"
         "with open(log_path, 'ab', buffering=0) as log_fh:\n"
         "    proc = subprocess.Popen(\n"
         "        [sys.executable, '-u', script_path, *child_args],\n"
@@ -88,6 +93,7 @@ def build_job_start_code(
         "        'pgid': pgid,\n"
         "        'runner_pid': os.getpid(),\n"
         "        'started_at': started_at,\n"
+        "        'heartbeat_at': started_at,\n"
         "        'finished_at': None,\n"
         "        'duration_s': None,\n"
         "        'exit_code': None,\n"
@@ -96,6 +102,14 @@ def build_job_start_code(
         "        'script_path': script_path,\n"
         "    }\n"
         "    write_meta(meta)\n"
+        "\n"
+        "    def _heartbeat():\n"
+        f"        while not stop_hb.wait({HEARTBEAT_INTERVAL_S!r}):\n"
+        "            meta['heartbeat_at'] = time.time()\n"
+        "            write_meta(meta)\n"
+        "\n"
+        "    hb_thread = threading.Thread(target=_heartbeat, daemon=True)\n"
+        "    hb_thread.start()\n"
         "\n"
         "    def _forward(signum, _frame):\n"
         "        killed['flag'] = True\n"
@@ -106,10 +120,13 @@ def build_job_start_code(
         "\n"
         "    signal.signal(signal.SIGTERM, _forward)\n"
         "    rc = proc.wait()\n"
+        "    stop_hb.set()\n"
+        "    hb_thread.join(timeout=1.0)\n"
         "\n"
         "finished_at = time.time()\n"
         "meta['exit_code'] = rc\n"
         "meta['finished_at'] = finished_at\n"
+        "meta['heartbeat_at'] = finished_at\n"
         "meta['duration_s'] = round(finished_at - started_at, 2)\n"
         "if killed['flag'] or rc < 0:\n"
         "    meta['status'] = 'killed'\n"
@@ -185,21 +202,48 @@ def build_job_kill_code(job_id: str, *, force: bool = False) -> str:
     )
 
 
+def annotate_job_meta(
+    meta: dict[str, Any],
+    *,
+    now: float | None = None,
+    stale_threshold_s: float = STALE_HEARTBEAT_THRESHOLD_S,
+) -> dict[str, Any]:
+    """Attach live elapsed/heartbeat diagnostics and flag OOM/stalled jobs."""
+    ts = time.time() if now is None else float(now)
+    if meta.get("status") == "running":
+        started_at = meta.get("started_at")
+        if isinstance(started_at, (int, float)):
+            meta["elapsed_s"] = round(max(0.0, ts - float(started_at)), 1)
+        heartbeat_at = meta.get("heartbeat_at")
+        if isinstance(heartbeat_at, (int, float)):
+            age_s = round(max(0.0, ts - float(heartbeat_at)), 1)
+            meta["heartbeat_age_s"] = age_s
+            if age_s > stale_threshold_s:
+                meta["status"] = "stalled"
+                meta["stale_warning"] = (
+                    f"No supervisor heartbeat for {age_s}s; job or supervisor may have been "
+                    "OOM-killed or the runtime restarted."
+                )
+    return meta
+
+
 def get_job_status(
     client: ColabUpstreamClient,
     runtime_name: str,
     job_id: str,
     *,
     tail_bytes: int = 4096,
+    stale_threshold_s: float = STALE_HEARTBEAT_THRESHOLD_S,
 ) -> dict[str, Any]:
     """Read detached job status and optional log tail strictly via Jupyter REST (non-blocking)."""
     safe_id = validate_job_id(job_id)
     conn = client.get_connection_info(runtime_name)
     meta_path = f"{JOBS_ROOT}/{safe_id}/meta.json"
     raw = jupyter.read_remote_bytes(client, runtime_name, meta_path, conn=conn)
-    meta = json.loads(raw.decode("utf-8"))
-    if meta.get("status") == "running" and isinstance(meta.get("started_at"), (int, float)):
-        meta["elapsed_s"] = round(max(0.0, time.time() - float(meta["started_at"])), 1)
+    meta = annotate_job_meta(
+        json.loads(raw.decode("utf-8")),
+        stale_threshold_s=stale_threshold_s,
+    )
     if tail_bytes > 0:
         log_path = f"{JOBS_ROOT}/{safe_id}/output.log"
         try:
@@ -209,10 +253,12 @@ def get_job_status(
             meta["log_bytes"] = tail["total_bytes"]
             meta["log_tail"] = tail["text"]
             meta["log_truncated"] = tail["truncated"]
+            meta["log_next_offset"] = tail.get("next_offset", tail["total_bytes"])
         except FileNotFoundError:
             meta["log_bytes"] = 0
             meta["log_tail"] = ""
             meta["log_truncated"] = False
+            meta["log_next_offset"] = 0
     meta["ok"] = True
     return meta
 
@@ -223,11 +269,21 @@ def get_job_logs(
     job_id: str,
     *,
     tail_bytes: int = 16384,
+    offset: int | None = None,
 ) -> dict[str, Any]:
-    """Read the tail of a detached job's log via HTTP Range (non-blocking)."""
+    """Read tail or incremental byte range of a detached job's log (non-blocking)."""
     safe_id = validate_job_id(job_id)
     log_path = f"{JOBS_ROOT}/{safe_id}/output.log"
-    res = jupyter.tail_remote_file(client, runtime_name, log_path, tail_bytes=tail_bytes)
+    if offset is not None:
+        res = jupyter.read_remote_range(
+            client,
+            runtime_name,
+            log_path,
+            offset=offset,
+            max_bytes=tail_bytes,
+        )
+    else:
+        res = jupyter.tail_remote_file(client, runtime_name, log_path, tail_bytes=tail_bytes)
     res["job_id"] = safe_id
     return res
 
@@ -235,6 +291,8 @@ def get_job_logs(
 def list_jobs(
     client: ColabUpstreamClient,
     runtime_name: str,
+    *,
+    stale_threshold_s: float = STALE_HEARTBEAT_THRESHOLD_S,
 ) -> dict[str, Any]:
     """List all detached jobs on a runtime via Jupyter Contents + Files APIs (non-blocking)."""
     conn = client.get_connection_info(runtime_name)
@@ -254,9 +312,10 @@ def list_jobs(
             raw = jupyter.read_remote_bytes(
                 client, runtime_name, f"{JOBS_ROOT}/{name}/meta.json", conn=conn
             )
-            meta = json.loads(raw.decode("utf-8"))
-            if meta.get("status") == "running" and isinstance(meta.get("started_at"), (int, float)):
-                meta["elapsed_s"] = round(max(0.0, time.time() - float(meta["started_at"])), 1)
+            meta = annotate_job_meta(
+                json.loads(raw.decode("utf-8")),
+                stale_threshold_s=stale_threshold_s,
+            )
             jobs_out.append(meta)
         except Exception:
             jobs_out.append({"job_id": name, "status": "unknown"})

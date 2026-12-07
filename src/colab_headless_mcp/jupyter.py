@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
+import http.client
 import json
 import os
 import posixpath
 import re
 import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,19 @@ from colab_headless_mcp.config import CHUNK_BYTES, DOWNLOAD_CHUNK_BYTES, redact_
 
 MAX_TAIL_BYTES = 2 * 1024 * 1024
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
+KERNEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_RETRYABLE_HTTP_STATUS: frozenset[int] = frozenset({429, 502, 503, 504})
+DEFAULT_UPLOAD_EXCLUDES: tuple[str, ...] = (
+    ".git",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "node_modules",
+    "*.pyc",
+    ".DS_Store",
+)
 
 
 def normalize_remote_path(remote_path: str) -> str:
@@ -58,15 +75,41 @@ def _jupyter_request(
     method: str = "GET",
     json_body: dict[str, Any] | None = None,
     timeout_s: int = 300,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
 ) -> tuple[int, bytes]:
     data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     headers = _jupyter_headers(token, is_json=json_body is not None)
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+    attempts = max(1, int(retries))
+    last_exc: Exception | None = None
+    last_result: tuple[int, bytes] | None = None
+
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status, body = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, body = exc.code, exc.read()
+        except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                if _retry_delay_s > 0:
+                    time.sleep(_retry_delay_s * (2**attempt))
+                continue
+            raise
+
+        last_result = (status, body)
+        if status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+            if _retry_delay_s > 0:
+                time.sleep(_retry_delay_s * (2**attempt))
+            continue
+        return status, body
+
+    if last_result is not None:
+        return last_result
+    assert last_exc is not None
+    raise last_exc
 
 
 def _ensure_remote_dir(conn: dict[str, str], rel_dir: str) -> None:
@@ -168,6 +211,18 @@ def upload_file(
     return _upload_file_with_conn(conn, src, rel, chunk_bytes=chunk_bytes)
 
 
+def _should_exclude(rel_posix: str, patterns: Sequence[str]) -> bool:
+    parts = rel_posix.split("/")
+    for pattern in patterns:
+        if not pattern:
+            continue
+        if fnmatch.fnmatch(rel_posix, pattern) or any(
+            fnmatch.fnmatch(part, pattern) for part in parts
+        ):
+            return True
+    return False
+
+
 def upload_directory(
     client: ColabUpstreamClient,
     runtime_name: str,
@@ -175,27 +230,33 @@ def upload_directory(
     remote_path: str,
     *,
     chunk_bytes: int = CHUNK_BYTES,
+    exclude: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Recursively upload a local directory tree to Colab via Jupyter Contents API."""
     src_root = Path(local_path).expanduser().resolve()
     if not src_root.is_dir():
         raise FileNotFoundError(f"Local directory not found: {src_root}")
     rel_root = normalize_remote_path(remote_path)
+    exclude_patterns = DEFAULT_UPLOAD_EXCLUDES if exclude is None else tuple(exclude)
     conn = client.get_connection_info(runtime_name)
     _ensure_remote_dir(conn, rel_root)
     created_dirs: set[str] = {rel_root}
 
     files_uploaded = 0
+    files_skipped = 0
     total_bytes = 0
     for item in sorted(src_root.rglob("*")):
         if not item.is_file():
+            continue
+        rel_sub = item.relative_to(src_root).as_posix()
+        if exclude_patterns and _should_exclude(rel_sub, exclude_patterns):
+            files_skipped += 1
             continue
         resolved = item.resolve()
         try:
             resolved.relative_to(src_root)
         except ValueError as exc:
             raise ValueError(f"Refusing to upload symlink outside source root: {item}") from exc
-        rel_sub = item.relative_to(src_root).as_posix()
         res = _upload_file_with_conn(
             conn,
             resolved,
@@ -210,6 +271,7 @@ def upload_directory(
         "ok": True,
         "remote_path": f"/{rel_root}",
         "files": files_uploaded,
+        "skipped": files_skipped,
         "bytes": total_bytes,
     }
 
@@ -220,6 +282,8 @@ def _download_file_with_conn(
     dest: Path,
     *,
     chunk_bytes: int = DOWNLOAD_CHUNK_BYTES,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
 ) -> dict[str, Any]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     token = conn["token"]
@@ -227,31 +291,49 @@ def _download_file_with_conn(
 
     staging = dest.with_name(f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.part")
     files_status = 0
+    attempts = max(1, int(retries))
     try:
-        req = urllib.request.Request(
-            f"{conn['url']}/files/{encoded_rel}",
-            headers=_jupyter_headers(token),
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
-                files_status = resp.status
-                if files_status == 200:
-                    written = 0
-                    with staging.open("wb") as out_handle:
-                        while block := resp.read(chunk_bytes):
-                            out_handle.write(block)
-                            written += len(block)
-                    os.replace(staging, dest)
-                    return {
-                        "ok": True,
-                        "remote_path": f"/{rel}",
-                        "local_path": str(dest),
-                        "bytes": written,
-                        "via": "files",
-                    }
-        except urllib.error.HTTPError as exc:
-            files_status = exc.code
+        for attempt in range(attempts):
+            req = urllib.request.Request(
+                f"{conn['url']}/files/{encoded_rel}",
+                headers=_jupyter_headers(token),
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=600) as resp:
+                    files_status = resp.status
+                    if files_status == 200:
+                        written = 0
+                        with staging.open("wb") as out_handle:
+                            while block := resp.read(chunk_bytes):
+                                out_handle.write(block)
+                                written += len(block)
+                        os.replace(staging, dest)
+                        return {
+                            "ok": True,
+                            "remote_path": f"/{rel}",
+                            "local_path": str(dest),
+                            "bytes": written,
+                            "via": "files",
+                        }
+                    if files_status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+                        if _retry_delay_s > 0:
+                            time.sleep(_retry_delay_s * (2**attempt))
+                        continue
+                    break
+            except urllib.error.HTTPError as exc:
+                files_status = exc.code
+                if files_status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+                    if _retry_delay_s > 0:
+                        time.sleep(_retry_delay_s * (2**attempt))
+                    continue
+                break
+            except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError):
+                if attempt + 1 < attempts:
+                    if _retry_delay_s > 0:
+                        time.sleep(_retry_delay_s * (2**attempt))
+                    continue
+                raise
 
         status2, raw2 = _jupyter_request(
             f"{conn['url']}/api/contents/{encoded_rel}?content=1",
@@ -385,6 +467,103 @@ def list_kernels(
             }
         )
     return out
+
+
+def _resolve_target_kernel(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    *,
+    kernel_id: str | None = None,
+    prefer_busy: bool = False,
+    conn: dict[str, str] | None = None,
+) -> tuple[dict[str, str], str]:
+    info = client.get_connection_info(runtime_name) if conn is None else conn
+    if kernel_id and kernel_id.strip():
+        kid = kernel_id.strip()
+        if not KERNEL_ID_RE.match(kid):
+            raise ValueError(f"Invalid kernel_id {kernel_id!r}")
+        return info, kid
+    token = info["token"]
+    status, body = _jupyter_request(f"{info['url']}/api/kernels", token, timeout_s=15)
+    if status != 200:
+        detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"GET /api/kernels failed ({status}): {detail}")
+    raw = json.loads(body.decode("utf-8"))
+    kernels = [item for item in (raw if isinstance(raw, list) else []) if isinstance(item, dict)]
+    if not kernels:
+        raise RuntimeError(f"No active Jupyter kernel found on {runtime_name}")
+    chosen = kernels[0]
+    if prefer_busy:
+        for item in kernels:
+            if str(item.get("execution_state", "")).lower() == "busy":
+                chosen = item
+                break
+    kid = str(chosen.get("id", "")).strip()
+    if not KERNEL_ID_RE.match(kid):
+        raise RuntimeError(f"Invalid kernel id returned by Jupyter: {kid!r}")
+    return info, kid
+
+
+def interrupt_kernel(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    *,
+    kernel_id: str | None = None,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Send a non-blocking Jupyter REST interrupt signal to a busy or target kernel."""
+    info, kid = _resolve_target_kernel(
+        client, runtime_name, kernel_id=kernel_id, prefer_busy=True
+    )
+    token = info["token"]
+    status, body = _jupyter_request(
+        f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/interrupt",
+        token,
+        method="POST",
+        timeout_s=timeout_s,
+        retries=2,
+    )
+    if status not in (200, 202, 204):
+        detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"POST /api/kernels/{kid}/interrupt failed ({status}): {detail}")
+    return {
+        "ok": True,
+        "runtime": runtime_name,
+        "action": "interrupt",
+        "kernel_id": kid,
+        "status_code": status,
+    }
+
+
+def restart_kernel(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    *,
+    kernel_id: str | None = None,
+    timeout_s: int = 60,
+) -> dict[str, Any]:
+    """Restart a Colab Jupyter kernel via REST without destroying the VM or /tmp disk."""
+    info, kid = _resolve_target_kernel(
+        client, runtime_name, kernel_id=kernel_id, prefer_busy=False
+    )
+    token = info["token"]
+    status, body = _jupyter_request(
+        f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/restart",
+        token,
+        method="POST",
+        timeout_s=timeout_s,
+        retries=1,
+    )
+    if status not in (200, 202, 204):
+        detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"POST /api/kernels/{kid}/restart failed ({status}): {detail}")
+    return {
+        "ok": True,
+        "runtime": runtime_name,
+        "action": "restart",
+        "kernel_id": kid,
+        "status_code": status,
+    }
 
 
 def list_remote_dir(
@@ -551,8 +730,90 @@ def tail_remote_file(
     return {
         "ok": True,
         "remote_path": f"/{rel}",
+        "offset": max(0, total_bytes - len(data)),
+        "next_offset": total_bytes,
         "total_bytes": total_bytes,
         "returned_bytes": len(data),
         "truncated": total_bytes > len(data),
+        "text": text,
+    }
+
+
+def read_remote_range(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    remote_path: str,
+    *,
+    offset: int = 0,
+    max_bytes: int = 16384,
+    conn: dict[str, str] | None = None,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Read up to `max_bytes` starting at byte `offset` via HTTP Range (non-blocking)."""
+    start_offset = int(offset)
+    if start_offset < 0:
+        raise ValueError(f"offset must be >= 0, got {start_offset}")
+    n_bytes = int(max_bytes)
+    if n_bytes < 1 or n_bytes > MAX_TAIL_BYTES:
+        raise ValueError(f"max_bytes must be between 1 and {MAX_TAIL_BYTES}, got {n_bytes}")
+    rel = normalize_remote_path(remote_path)
+    info = client.get_connection_info(runtime_name) if conn is None else conn
+    token = info["token"]
+    encoded_rel = _encode_rel_path(rel)
+
+    end_offset = start_offset + n_bytes - 1
+    headers = _jupyter_headers(token)
+    headers["Range"] = f"bytes={start_offset}-{end_offset}"
+    req = urllib.request.Request(
+        f"{info['url']}/files/{encoded_rel}",
+        headers=headers,
+        method="GET",
+    )
+    data: bytes
+    total_bytes: int
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+            if resp.status == 206:
+                content_range = str(resp.headers.get("Content-Range", "") or "")
+                match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
+                total_bytes = int(match.group(1)) if match else start_offset + len(raw)
+                data = raw
+            else:
+                total_bytes = len(raw)
+                data = raw[start_offset : start_offset + n_bytes]
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise FileNotFoundError(f"Remote file not found: /{rel}") from exc
+        if exc.code == 416:
+            content_range = str(exc.headers.get("Content-Range", "") if exc.headers else "")
+            match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
+            if match:
+                total_bytes = int(match.group(1))
+                data = b""
+            else:
+                full = read_remote_bytes(
+                    client, runtime_name, remote_path, conn=info, timeout_s=timeout_s
+                )
+                total_bytes = len(full)
+                data = full[start_offset : start_offset + n_bytes]
+        else:
+            detail = redact_secrets(exc.read().decode("utf-8", "replace")[:240], (token,))
+            raise RuntimeError(f"Range read /{rel} failed ({exc.code}): {detail}") from exc
+
+    if start_offset <= total_bytes:
+        next_offset = min(total_bytes, start_offset + len(data))
+    else:
+        next_offset = start_offset
+    text = redact_secrets(data.decode("utf-8", errors="replace"), (token,))
+    return {
+        "ok": True,
+        "remote_path": f"/{rel}",
+        "offset": start_offset,
+        "next_offset": next_offset,
+        "total_bytes": total_bytes,
+        "returned_bytes": len(data),
+        "eof": next_offset >= total_bytes,
+        "truncated": next_offset < total_bytes,
         "text": text,
     }

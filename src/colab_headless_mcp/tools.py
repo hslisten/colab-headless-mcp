@@ -79,6 +79,22 @@ def _sanitize_runtimes_payload(payload: Any) -> Any:
     return payload
 
 
+def _extract_active_runtime_names(raw_active: Any) -> set[str] | None:
+    """Extract active `runtimes/...` names from a structured `list_runtimes` payload."""
+    items: list[Any] | None = None
+    if isinstance(raw_active, dict) and isinstance(raw_active.get("runtimes"), list):
+        items = raw_active["runtimes"]
+    elif isinstance(raw_active, list):
+        items = raw_active
+    if items is None:
+        return None
+    names: set[str] = set()
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.add(item["name"])
+    return names
+
+
 def _is_transient_stream_error(message: str) -> bool:
     lowered = message.lower()
     return any(marker in lowered for marker in _TRANSIENT_STREAM_MARKERS)
@@ -200,6 +216,7 @@ class ColabService:
         registry: dict[str, Any],
         *,
         include_kernel_state: bool = True,
+        active_runtime_names: set[str] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         raw_slots = registry.get("slots") or {}
@@ -214,13 +231,49 @@ class ColabService:
             updated_at = item.get("updated_at")
             if isinstance(updated_at, (int, float)):
                 item["idle_minutes"] = round(max(0.0, (now - float(updated_at)) / 60.0), 1)
-            if include_kernel_state and item.get("runtime"):
-                item["kernel_state"] = self._probe_kernel_state(str(item["runtime"]))
+            rt_name = str(item.get("runtime", ""))
+            is_stale = active_runtime_names is not None and bool(rt_name) and (
+                rt_name not in active_runtime_names
+            )
+            if active_runtime_names is not None:
+                item["stale"] = is_stale
+            if is_stale:
+                item["kernel_state"] = "terminated"
+            elif include_kernel_state and rt_name:
+                item["kernel_state"] = self._probe_kernel_state(rt_name)
             enriched_slots[slot_name] = item
         return {
             "default_slot": registry.get("default_slot", ""),
             "slots": enriched_slots,
         }
+
+    def _resolve_session_for_runtime(
+        self,
+        runtime_name: str,
+        *,
+        slot: str | None = None,
+    ) -> str:
+        """Resolve or create a Jupyter session on an existing runtime without spawning a new VM."""
+        reg = self.state.load()
+        slots = reg.get("slots") or {}
+        if slot and slot.strip():
+            entry = slots.get(slot.strip())
+            if isinstance(entry, dict) and entry.get("runtime") == runtime_name:
+                cached = str(entry.get("session") or "")
+                if cached:
+                    return cached
+        for entry in slots.values():
+            if isinstance(entry, dict) and entry.get("runtime") == runtime_name:
+                cached = str(entry.get("session") or "")
+                if cached:
+                    return cached
+        if not self._runtime_alive(runtime_name):
+            raise RuntimeError(f"Runtime {runtime_name} is not active")
+        ses_res = self.client.call_tool("create_session", {"parent": runtime_name}, timeout_s=120)
+        session_name = _extract_session(ses_res)
+        if not session_name:
+            raise RuntimeError(f"create_session on {runtime_name} failed: {ses_res['text'][:300]}")
+        return session_name
 
     def _runtime_alive(self, runtime_name: str) -> bool:
         try:
@@ -453,11 +506,15 @@ class ColabService:
         specs = self.client.call_tool("list_runtime_specs", {}, timeout_s=60)
         runtimes = self.client.call_tool("list_runtimes", {}, timeout_s=60)
         raw_active = runtimes["structured"] or runtimes["text"]
+        active_names = _extract_active_runtime_names(raw_active)
         return {
             "subscription": sub["structured"] or sub["text"],
             "specs": specs["structured"] or specs["text"],
             "active_runtimes": _sanitize_runtimes_payload(raw_active),
-            "managed_state": self._enrich_managed_state(self.state.load()),
+            "managed_state": self._enrich_managed_state(
+                self.state.load(),
+                active_runtime_names=active_names,
+            ),
         }
 
     def handle_ensure_runtime(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -547,13 +604,21 @@ class ColabService:
         local_path = str(args["local_path"])
         remote_path = str(args["remote_path"])
         recursive = bool(args.get("recursive", False))
+        raw_exclude = args.get("exclude")
+        exclude = [str(p) for p in raw_exclude] if raw_exclude is not None else None
         src = Path(local_path).expanduser().resolve()
         if src.is_dir():
             if not recursive:
                 raise ValueError(
                     f"{src} is a directory; pass recursive=true to upload directories"
                 )
-            return jupyter.upload_directory(self.client, runtime_name, local_path, remote_path)
+            return jupyter.upload_directory(
+                self.client,
+                runtime_name,
+                local_path,
+                remote_path,
+                exclude=exclude,
+            )
         return jupyter.upload_file(self.client, runtime_name, local_path, remote_path)
 
     def handle_download(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -575,6 +640,12 @@ class ColabService:
                 "action": "kernel",
                 "kernels": kernels,
             }
+        if action == "interrupt":
+            kernel_id = str(args["kernel_id"]) if args.get("kernel_id") else None
+            return jupyter.interrupt_kernel(self.client, runtime_name, kernel_id=kernel_id)
+        if action == "restart":
+            kernel_id = str(args["kernel_id"]) if args.get("kernel_id") else None
+            return jupyter.restart_kernel(self.client, runtime_name, kernel_id=kernel_id)
         if action == "ls":
             remote_path = str(args.get("remote_path", "/content") or "/content")
             res = jupyter.list_remote_dir(self.client, runtime_name, remote_path)
@@ -586,13 +657,26 @@ class ColabService:
             if not remote_path:
                 raise ValueError("action='tail' requires 'remote_path'")
             tail_bytes = int(args.get("tail_bytes", 8192))
-            res = jupyter.tail_remote_file(
-                self.client, runtime_name, remote_path, tail_bytes=tail_bytes
-            )
+            offset_arg = args.get("offset")
+            if offset_arg is not None:
+                res = jupyter.read_remote_range(
+                    self.client,
+                    runtime_name,
+                    remote_path,
+                    offset=int(offset_arg),
+                    max_bytes=tail_bytes,
+                )
+            else:
+                res = jupyter.tail_remote_file(
+                    self.client, runtime_name, remote_path, tail_bytes=tail_bytes
+                )
             res["runtime"] = runtime_name
             res["action"] = "tail"
             return res
-        raise ValueError(f"Unknown inspect action {action!r}; expected one of: kernel, ls, tail")
+        raise ValueError(
+            f"Unknown inspect action {action!r}; "
+            "expected one of: kernel, ls, tail, interrupt, restart"
+        )
 
     def handle_job(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip().lower()
@@ -665,26 +749,39 @@ class ColabService:
             return res
         if action == "logs":
             tail_bytes = int(args.get("tail_bytes", 16384))
-            res = jobs.get_job_logs(self.client, runtime_name, job_id, tail_bytes=tail_bytes)
+            offset_arg = args.get("offset")
+            offset = int(offset_arg) if offset_arg is not None else None
+            res = jobs.get_job_logs(
+                self.client,
+                runtime_name,
+                job_id,
+                tail_bytes=tail_bytes,
+                offset=offset,
+            )
             res["runtime"] = runtime_name
             return res
         if action == "kill":
             force = bool(args.get("force", False))
             slot = args.get("slot")
-            ensured = self.ensure_runtime_and_session(
-                spec="auto",
-                new_session=False,
+            if self._probe_kernel_state(runtime_name) == "busy":
+                raise RuntimeError(
+                    f"Main Jupyter kernel on {runtime_name} is currently busy; "
+                    "interrupt it via colab_inspect(action='interrupt') or wait before killing "
+                    f"job {job_id!r}."
+                )
+            session_name = self._resolve_session_for_runtime(
+                runtime_name,
                 slot=str(slot) if slot else None,
             )
             kill_code = jobs.build_job_kill_code(job_id, force=force)
-            exec_res = self.execute_in_session(ensured["session"], kill_code, max_continuations=1)
+            exec_res = self.execute_in_session(session_name, kill_code, max_continuations=1)
             if not exec_res["ok"]:
                 detail = exec_res["stderr"] or exec_res["error"] or "failed to kill job"
                 raise RuntimeError(f"Failed to kill job {job_id!r}: {detail}")
             parsed: dict[str, Any] = {"ok": True, "job_id": job_id}
             with contextlib.suppress(json.JSONDecodeError):
                 parsed = json.loads(exec_res["stdout"].strip())
-            parsed["runtime"] = ensured["runtime"]
+            parsed["runtime"] = runtime_name
             return parsed
 
         raise ValueError(
@@ -761,13 +858,35 @@ class ColabService:
             "injected": f"{env_name} (in-memory only)",
         }
 
-    def handle_list(self, _args: dict[str, Any]) -> dict[str, Any]:
+    def handle_list(self, args: dict[str, Any]) -> dict[str, Any]:
         res = self.client.call_tool("list_runtimes", {}, timeout_s=60)
         raw_active = res["structured"] or res["text"]
-        return {
+        active_names = _extract_active_runtime_names(raw_active)
+        pruned_slots: list[str] = []
+        if bool(args.get("prune_stale", False)) and active_names is not None:
+
+            def _prune(current: dict[str, Any]) -> list[str]:
+                cur_slots = current.get("slots") or {}
+                dead = [
+                    k
+                    for k, v in list(cur_slots.items())
+                    if isinstance(v, dict) and v.get("runtime") not in active_names
+                ]
+                for key in dead:
+                    cur_slots.pop(key, None)
+                return dead
+
+            pruned_slots = self.state.update(_prune)
+        out: dict[str, Any] = {
             "active_runtimes": _sanitize_runtimes_payload(raw_active),
-            "managed_state": self._enrich_managed_state(self.state.load()),
+            "managed_state": self._enrich_managed_state(
+                self.state.load(),
+                active_runtime_names=active_names,
+            ),
         }
+        if pruned_slots:
+            out["pruned_slots"] = pruned_slots
+        return out
 
     def handle_delete(self, args: dict[str, Any]) -> dict[str, Any]:
         target = args.get("runtime")
@@ -916,7 +1035,15 @@ class ColabService:
                             "type": "integer",
                             "minimum": 0,
                             "maximum": jupyter.MAX_TAIL_BYTES,
-                            "description": "Trailing log bytes to return on status/logs",
+                            "description": "Trailing or chunk log bytes to return on status/logs",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Byte offset for incremental forward reading on action='logs' "
+                                "(pass previous next_offset to stream new output)"
+                            ),
                         },
                         "force": {
                             "type": "boolean",
@@ -934,20 +1061,22 @@ class ColabService:
                 "handler": self.handle_job,
             },
             "colab_inspect": {
-                "title": "Non-blocking inspection of Colab kernels, files, and logs",
+                "title": "Non-blocking inspection and kernel control on Colab",
                 "description": (
-                    "Inspect a running Colab runtime strictly via Jupyter REST APIs without "
-                    "blocking on Python kernel execution (works even when the kernel is busy). "
-                    "Actions: 'kernel' (idle/busy state), 'ls' (list remote directory), "
-                    "'tail' (HTTP Range read of trailing log/file bytes)."
+                    "Inspect or rescue a running Colab runtime strictly via Jupyter REST APIs "
+                    "without blocking on Python kernel execution (works even when the kernel is "
+                    "busy). Actions: 'kernel' (idle/busy state), 'ls' (list remote directory), "
+                    "'tail' (HTTP Range read from end or from byte 'offset'), 'interrupt' "
+                    "(send KeyboardInterrupt to a busy kernel), 'restart' (restart kernel "
+                    "without destroying the VM or /tmp)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["kernel", "ls", "tail"],
-                            "description": "Inspection action (default: kernel)",
+                            "enum": ["kernel", "ls", "tail", "interrupt", "restart"],
+                            "description": "Inspection or kernel control action (default: kernel)",
                         },
                         "remote_path": {
                             "type": "string",
@@ -958,7 +1087,21 @@ class ColabService:
                             "minimum": 1,
                             "maximum": jupyter.MAX_TAIL_BYTES,
                             "description": (
-                                "Trailing bytes to read for action='tail' (default: 8192)"
+                                "Max bytes to read for action='tail' (default: 8192)"
+                            ),
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional byte offset for forward incremental reading on "
+                                "action='tail'"
+                            ),
+                        },
+                        "kernel_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional Jupyter kernel ID for action='interrupt' or 'restart'"
                             ),
                         },
                         "slot": {"type": "string", "description": "Optional named machine slot"},
@@ -1019,6 +1162,15 @@ class ColabService:
                         "recursive": {
                             "type": "boolean",
                             "description": "Upload a local directory recursively (default: false)",
+                        },
+                        "exclude": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional glob/name patterns to skip on recursive upload "
+                                "(defaults to .git, __pycache__, .venv, node_modules, *.pyc; "
+                                "pass [] to disable)"
+                            ),
                         },
                         "runtime": {"type": "string", "description": "Optional runtime name"},
                         "slot": {"type": "string", "description": "Optional named machine slot"},
@@ -1109,9 +1261,21 @@ class ColabService:
                 "title": "List active Colab runtimes",
                 "description": (
                     "List sanitized active Colab runtimes (proxy JWTs redacted) alongside "
-                    "managed local slots with uptime, idle duration, and non-blocking kernel state."
+                    "managed local slots with uptime, idle duration, stale status, and "
+                    "non-blocking kernel state."
                 ),
-                "inputSchema": {"type": "object", "properties": {}},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prune_stale": {
+                            "type": "boolean",
+                            "description": (
+                                "Remove dead/reclaimed local slots not present in active "
+                                "runtimes (default: false)"
+                            ),
+                        },
+                    },
+                },
                 "handler": self.handle_list,
             },
             "colab_delete": {

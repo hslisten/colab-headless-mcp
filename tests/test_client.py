@@ -133,3 +133,34 @@ def test_raw_post_recovers_complete_sse_from_incomplete_read_and_raises_on_trunc
     )
     with pytest.raises(RuntimeError, match="IncompleteRead"):
         client._raw_post({"jsonrpc": "2.0", "method": "ping"})
+
+
+def test_ensure_initialized_is_thread_safe_and_initializes_once(monkeypatch):
+    import threading
+    import time
+
+    tokens = DummyTokens()
+    client = ColabUpstreamClient(tokens, endpoint="https://example.invalid/mcp")
+    init_calls = 0
+
+    def fake_raw_post(payload: dict[str, Any], timeout_s: int = 660):
+        nonlocal init_calls
+        if payload["method"] == "initialize":
+            init_calls += 1
+            time.sleep(0.05)
+            return (
+                200,
+                {"mcp-session-id": "shared-sid"},
+                json.dumps({"jsonrpc": "2.0", "result": {}}),
+            )
+        return 202, {}, ""
+
+    monkeypatch.setattr(client, "_raw_post", fake_raw_post)
+    threads = [threading.Thread(target=client.ensure_initialized) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert init_calls == 1
+    assert client._session_id == "shared-sid"
