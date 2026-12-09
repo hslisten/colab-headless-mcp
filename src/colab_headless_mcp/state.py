@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -12,10 +13,8 @@ from typing import Any
 
 from colab_headless_mcp.auth import write_private_json
 
-try:
+if sys.platform != "win32":
     import fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    fcntl = None  # type: ignore[assignment]
 
 
 class StateStore:
@@ -30,15 +29,15 @@ class StateStore:
     def _locked(self) -> Iterator[None]:
         self._lock_file.parent.mkdir(parents=True, exist_ok=True)
         with self._thread_lock:
-            if fcntl is None:
+            if sys.platform != "win32":
+                with self._lock_file.open("a+", encoding="utf-8") as lock_handle:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            else:
                 yield
-                return
-            with self._lock_file.open("a+", encoding="utf-8") as lock_handle:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
     def _read_unlocked(self) -> dict[str, Any]:
         try:
