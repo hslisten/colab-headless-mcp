@@ -690,9 +690,7 @@ def interrupt_kernel(
     timeout_s: int = 30,
 ) -> dict[str, Any]:
     """Send a non-blocking Jupyter REST interrupt signal to a busy or target kernel."""
-    info, kid = _resolve_target_kernel(
-        client, runtime_name, kernel_id=kernel_id, prefer_busy=True
-    )
+    info, kid = _resolve_target_kernel(client, runtime_name, kernel_id=kernel_id, prefer_busy=True)
     token = info["token"]
     status, body = _jupyter_request(
         f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/interrupt",
@@ -721,9 +719,7 @@ def restart_kernel(
     timeout_s: int = 60,
 ) -> dict[str, Any]:
     """Restart a Colab Jupyter kernel via REST without destroying the VM or /tmp disk."""
-    info, kid = _resolve_target_kernel(
-        client, runtime_name, kernel_id=kernel_id, prefer_busy=False
-    )
+    info, kid = _resolve_target_kernel(client, runtime_name, kernel_id=kernel_id, prefer_busy=False)
     token = info["token"]
     status, body = _jupyter_request(
         f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/restart",

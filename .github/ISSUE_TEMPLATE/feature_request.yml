@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest an improvement or new capability for colab-headless-mcp
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workflow gap or pain point you are running into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: How should this work via MCP tool parameters and/or CLI flags while keeping zero runtime dependencies?
+    validations:
+      required: true

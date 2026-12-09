@@ -9,6 +9,7 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+uv.lock
 
 # Local secrets & OAuth credentials (never commit)
 client_secret*.json

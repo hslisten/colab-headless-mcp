@@ -85,8 +85,8 @@ class SlotLifecycleManager:
         *,
         auto_delete_on_expire: bool = False,
         probe_kernel_state: Callable[[str], str],
-        ping_fn: Callable[[str], None],
-        delete_fn: Callable[[str, str], None],
+        ping_fn: Callable[[str], Any],
+        delete_fn: Callable[[str, str], Any],
         interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
     ) -> dict[str, Any]:
         """Enable, update, or disable (minutes=0) bounded keepalive for `slot`."""
@@ -290,7 +290,7 @@ class SlotLifecycleManager:
         job_id: str,
         *,
         poll_status_fn: Callable[[str, str], dict[str, Any]],
-        delete_fn: Callable[[str, str], None],
+        delete_fn: Callable[[str, str], Any],
         poll_interval_s: float = DEFAULT_JOB_WATCH_POLL_S,
     ) -> None:
         """Delete `runtime` automatically once detached `job_id` reaches a terminal status."""

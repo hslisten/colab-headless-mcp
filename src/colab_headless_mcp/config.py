@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 from collections.abc import Iterable
@@ -60,6 +61,24 @@ _JSON_TOKEN_FIELD_RE = re.compile(
     r'("(?:access_token|refresh_token|client_secret|token)"\s*:\s*")([^"]+)(")',
     re.IGNORECASE,
 )
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def parse_rfc3339_utc(timestamp: str) -> dt.datetime | None:
+    """Parse an RFC3339/ISO-8601 timestamp (including Go 9-digit nanoseconds) into UTC datetime."""
+    cleaned = timestamp.strip()
+    if not cleaned:
+        return None
+    normalized = _FRAC_SECONDS_RE.sub(r"\1", cleaned)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def default_config_dir() -> Path:
@@ -142,9 +161,7 @@ def parse_spec_candidates(spec: str) -> tuple[tuple[str, ...], bool]:
         expanded = SPEC_ALIASES.get(part, (part,))
         for item in expanded:
             if item not in SPECS:
-                raise ValueError(
-                    f"Unknown spec {item!r}. Valid specs: {valid_specs_summary()}"
-                )
+                raise ValueError(f"Unknown spec {item!r}. Valid specs: {valid_specs_summary()}")
             if item not in seen:
                 seen.add(item)
                 candidates.append(item)

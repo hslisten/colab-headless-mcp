@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import http.client
 import json
-import re
 import threading
 import time
 import urllib.error
@@ -20,6 +18,7 @@ from colab_headless_mcp.config import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
     SERVER_NAME,
+    parse_rfc3339_utc,
     redact_secrets,
 )
 
@@ -28,23 +27,11 @@ _IDEMPOTENT_READ_TOOLS: frozenset[str] = frozenset(
 )
 _CONN_CACHE_MAX_TTL_S = 300.0
 _CONN_EXPIRY_MARGIN_S = 120.0
-_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 def _parse_iso_epoch(raw: str) -> float | None:
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    normalized = _FRAC_SECONDS_RE.sub(r"\1", cleaned)
-    if normalized.endswith(("Z", "z")):
-        normalized = normalized[:-1] + "+00:00"
-    try:
-        parsed = dt.datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.timestamp()
+    parsed = parse_rfc3339_utc(raw)
+    return None if parsed is None else parsed.timestamp()
 
 
 class ColabUpstreamClient:
@@ -170,12 +157,7 @@ class ColabUpstreamClient:
 
         with self._session_lock:
             has_session = bool(self._session_id)
-        if (
-            status in (400, 404)
-            and has_session
-            and not _retried_session
-            and method != "initialize"
-        ):
+        if status in (400, 404) and has_session and not _retried_session and method != "initialize":
             self.ensure_initialized(force=True)
             return self.rpc(
                 method,
@@ -273,9 +255,7 @@ class ColabUpstreamClient:
                 self._conn_cache.clear()
                 return
             full_name = (
-                runtime_name
-                if runtime_name.startswith("runtimes/")
-                else f"runtimes/{runtime_name}"
+                runtime_name if runtime_name.startswith("runtimes/") else f"runtimes/{runtime_name}"
             )
             self._conn_cache.pop(full_name, None)
 

@@ -1,5 +1,11 @@
 # colab-headless-mcp
 
+[![CI](https://github.com/hslisten/colab-headless-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hslisten/colab-headless-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hslisten/colab-headless-mcp)](https://github.com/hslisten/colab-headless-mcp/releases)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+
 **Zero-dependency headless stdio MCP server and CLI for Google Colab GPU/TPU/CPU runtimes — no browser tab or Chrome extension required.**
 
 `colab-headless-mcp` bridges any stdio Model Context Protocol (MCP) client (**Claude Code**, **Cursor**, **Windsurf**, **Codex**, **Antigravity**, etc.) directly to Google's official headless Colab MCP API (`https://colaboratory.googleapis.com/mcp`), turning Google Colab into a scriptable, multi-slot cloud compute workstation for AI agents and automated pipelines.
@@ -73,8 +79,9 @@ pipx install .
 ## One-Time Google OAuth Setup
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, and enable the **Colaboratory API** (`colaboratory.googleapis.com`).
-2. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of type **Desktop app** and download `client_secret.json`.
-3. Run the built-in PKCE login helper:
+2. Under **Google Auth Platform → Audience** (or **OAuth consent screen**), switch the publishing status from **Testing** to **In production** (for personal self-use, you do **not** need to submit for Google verification; leaving an app in *Testing* causes Google to expire OAuth `refresh_token`s every 7 days).
+3. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of type **Desktop app** and download `client_secret.json`.
+4. Run the built-in PKCE login helper:
 
 ```bash
 colab-headless-mcp auth \
@@ -170,6 +177,48 @@ Or zero-install with `uvx`:
 
 ---
 
+## Example: Unattended Overnight GPU Job with Live Telemetry
+
+An AI agent (or shell script) can provision an H100/A100, sync a repo in ~2 s, launch a detached training job with automatic artifact backup and zero-waste cleanup, and monitor GPU/RAM/disk live without blocking the kernel:
+
+```bash
+# 1. Wait up to 5 min for H100 or A100 HighMem (never downgrade below A100 HighMem)
+colab-headless-mcp ensure --slot train --spec gpu_h100,gpu_a100_highmem --wait-timeout 300
+
+# 2. Pack & sync local repo as a single .tar.gz + enable 45-min background Drive token auto-refresh
+colab-headless-mcp upload --slot train --local ./src --remote /tmp/work/src --pack
+colab-headless-mcp bootstrap-drive --slot train --remote gdrive --auto-refresh 45
+
+# 3. Launch detached training with post-exit log/checkpoint backup and automatic VM deletion
+colab-headless-mcp job start --slot train --job-id run-01 \
+  --command "torchrun --nproc_per_node=1 /tmp/work/src/train.py" \
+  --post-command 'rclone copy "$COLAB_JOB_LOG" gdrive:runs/run-01/ && rclone copy /tmp/checkpoints gdrive:runs/run-01/ckpt/' \
+  --delete-runtime-on-exit
+```
+
+Non-blocking `colab_job(action="status")` response (safe to poll at any time):
+
+```json
+{
+  "ok": true,
+  "job_id": "run-01",
+  "status": "running",
+  "elapsed_s": 842.5,
+  "heartbeat_age_s": 4.2,
+  "telemetry": {
+    "cpu_load_1m": 3.14,
+    "ram_used_gb": 18.4,
+    "ram_total_gb": 83.48,
+    "ram_pct": 22.0,
+    "tmp_free_gb": 194.6,
+    "gpus": [{ "index": 0, "name": "NVIDIA H100 80GB HBM3", "util_pct": 98, "mem_used_mb": 46120, "mem_total_mb": 81559, "temp_c": 64 }]
+  },
+  "log_tail": "step=1200 loss=0.4128 lr=3.0e-4\n"
+}
+```
+
+---
+
 ## Standalone CLI
 
 Every MCP tool is also available directly from the command line:
@@ -210,7 +259,10 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ```bash
 uv run --group dev ruff check .
-uv run --group dev pytest -q
+uv run --group dev ruff format --check .
+uv run --group dev mypy src/colab_headless_mcp
+uv run --group dev pytest --cov=colab_headless_mcp -q
+uv build
 ```
 
 ## License

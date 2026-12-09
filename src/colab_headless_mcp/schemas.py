@@ -286,8 +286,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                         "type": "integer",
                         "minimum": 0,
                         "description": (
-                            "Optional byte offset for forward incremental reading on "
-                            "action='tail'"
+                            "Optional byte offset for forward incremental reading on action='tail'"
                         ),
                     },
                     "kernel_id": {

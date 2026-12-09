@@ -659,9 +659,7 @@ def test_per_slot_lock_prevents_duplicate_vm_creation_on_concurrent_ensure(tmp_p
     service.close()
 
 
-def test_ensure_runtime_wait_poll_and_keepalive_and_all_slots_job_list(
-    tmp_path: Path, monkeypatch
-):
+def test_ensure_runtime_wait_poll_and_keepalive_and_all_slots_job_list(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("colab_headless_mcp.tools.time.sleep", lambda _s: None)
     service, client = _make_service(tmp_path)
     orig_call = client.call_tool
@@ -775,4 +773,161 @@ def test_upload_packed_tarball_and_drive_auto_refresh(tmp_path: Path, monkeypatc
     )
     assert drv["auto_refresh"]["enabled"] is True
     assert service.lifecycle.describe_slot("w1")["drive_auto_refresh"]["every_minutes"] == 45
+    service.close()
+
+
+def test_cli_v04_flags_end_to_end(tmp_path: Path, monkeypatch, capsys):
+    from colab_headless_mcp import drive
+
+    service, _ = _make_service(tmp_path)
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+
+    # ensure with wait-timeout, retry-interval, keepalive, auto-delete-on-expire
+    assert (
+        cli.main(
+            [
+                "ensure",
+                "--slot",
+                "c1",
+                "--spec",
+                "cpu",
+                "--wait-timeout",
+                "10",
+                "--retry-interval",
+                "2",
+                "--keepalive",
+                "15",
+                "--auto-delete-on-expire",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    ens = json.loads(capsys.readouterr().out)
+    assert ens["keepalive"]["enabled"] is True
+    assert ens["keepalive"]["keepalive_minutes"] == 15
+    assert ens["keepalive"]["auto_delete_on_expire"] is True
+
+    # exec --command --workdir
+    assert (
+        cli.main(
+            ["exec", "--slot", "c1", "--command", "echo ok", "--workdir", "/tmp"],
+            service=service,
+        )
+        == 0
+    )
+    ex = json.loads(capsys.readouterr().out)
+    assert ex["ok"] is True
+
+    # job start --command --post-command --delete-runtime-on-exit & job list --all-slots
+    assert (
+        cli.main(
+            [
+                "job",
+                "start",
+                "--slot",
+                "c1",
+                "--job-id",
+                "cli-job",
+                "--command",
+                "echo hi",
+                "--post-command",
+                "echo post",
+                "--delete-runtime-on-exit",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    started = json.loads(capsys.readouterr().out)
+    assert started["job_id"] == "cli-job"
+    assert started["delete_runtime_on_exit"] is True
+
+    monkeypatch.setattr(jobs, "list_jobs", lambda _c, _rt: {"ok": True, "jobs": []})
+    assert cli.main(["job", "list", "--all-slots"], service=service) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["all_slots"] is True
+    assert "c1" in listed["slots"]
+
+    # upload --pack & download --concurrency
+    src_dir = tmp_path / "pkg_cli"
+    src_dir.mkdir()
+    (src_dir / "x.py").write_bytes(b"pass\n")
+    monkeypatch.setattr(
+        jupyter,
+        "upload_file",
+        lambda _c, _rt, lp, rp: {"ok": True, "remote_path": rp, "bytes": Path(lp).stat().st_size},
+    )
+    assert (
+        cli.main(
+            ["upload", "--slot", "c1", "--local", str(src_dir), "--remote", "/tmp/pkg", "--pack"],
+            service=service,
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["via"] == "tar.gz"
+
+    seen_dl: list[int] = []
+    monkeypatch.setattr(
+        jupyter,
+        "download_directory",
+        lambda _c, _rt, rp, lp, concurrency=4: (
+            seen_dl.append(concurrency) or {"ok": True, "files": 0, "bytes": 0}
+        ),
+    )
+    assert (
+        cli.main(
+            [
+                "download",
+                "--slot",
+                "c1",
+                "--remote",
+                "/tmp/out",
+                "--local",
+                str(tmp_path / "out"),
+                "-r",
+                "--concurrency",
+                "6",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    assert seen_dl == [6]
+    capsys.readouterr()
+
+    # bootstrap-drive --auto-refresh
+    monkeypatch.setattr(
+        drive,
+        "mint_ephemeral_rclone_token",
+        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
+            remote=remote,
+            sanitized_token='{"access_token":"tok"}',
+            scope="drive",
+            raw_access_token="tok",
+            expiry="2026-12-09T19:00:00Z",
+            ttl_seconds=3600,
+            refreshed=True,
+        ),
+    )
+    assert (
+        cli.main(
+            [
+                "bootstrap-drive",
+                "--slot",
+                "c1",
+                "--no-verify-quota",
+                "--auto-refresh",
+                "40",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    drv_out = json.loads(capsys.readouterr().out)
+    assert drv_out["auto_refresh"]["auto_refresh_minutes"] == 40
     service.close()

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -26,7 +27,7 @@ jobs:
             python-version: "3.12"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -38,5 +39,15 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check .
 
-      - name: Pytest
-        run: uv run pytest -q
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy type check
+        run: uv run mypy src/colab_headless_mcp
+
+      - name: Pytest with coverage
+        run: uv run pytest --cov=colab_headless_mcp --cov-report=term-missing -q
+
+      - name: Build sdist and wheel
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: uv build

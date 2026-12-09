@@ -611,9 +611,7 @@ class ColabService:
                     f"create_runtime ({only['spec']}) failed{waited_note}: {only['error']}"
                 )
             summary = "; ".join(f"{a['spec']}: {a['error']}" for a in fallback_attempts)
-            raise RuntimeError(
-                f"create_runtime failed for all candidates{waited_note} ({summary})"
-            )
+            raise RuntimeError(f"create_runtime failed for all candidates{waited_note} ({summary})")
 
         ses_res = self.client.call_tool("create_session", {"parent": runtime_name}, timeout_s=120)
         session_name = _extract_session(ses_res)

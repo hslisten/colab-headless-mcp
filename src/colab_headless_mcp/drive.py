@@ -12,12 +12,11 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from colab_headless_mcp.config import redact_secrets
+from colab_headless_mcp.config import parse_rfc3339_utc, redact_secrets
 
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 EPHEMERAL_SHM_RCLONE_CONF = "/dev/shm/.colab_rclone_ephemeral.conf"
 DEFAULT_MIN_TOKEN_TTL_S = 2400
-_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 @dataclass(frozen=True)
@@ -38,19 +37,7 @@ class EphemeralDriveConfig:
 
 def parse_rclone_expiry(expiry: str) -> dt.datetime | None:
     """Parse an rclone RFC3339 token expiry timestamp into a timezone-aware UTC datetime."""
-    cleaned = expiry.strip()
-    if not cleaned:
-        return None
-    normalized = _FRAC_SECONDS_RE.sub(r"\1", cleaned)
-    if normalized.endswith(("Z", "z")):
-        normalized = normalized[:-1] + "+00:00"
-    try:
-        parsed = dt.datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
+    return parse_rfc3339_utc(expiry)
 
 
 def token_ttl_seconds(expiry: str, *, now: dt.datetime | None = None) -> int | None:

@@ -83,8 +83,10 @@ def test_rpc_recovers_expired_mcp_session_on_404(monkeypatch):
             )
         if method == "notifications/initialized":
             return 202, {}, ""
-        return 200, {"mcp-session-id": "fresh-sid"}, json.dumps(
-            {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "ok"}]}}
+        return (
+            200,
+            {"mcp-session-id": "fresh-sid"},
+            json.dumps({"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "ok"}]}}),
         )
 
     monkeypatch.setattr(client, "_raw_post", fake_raw_post)

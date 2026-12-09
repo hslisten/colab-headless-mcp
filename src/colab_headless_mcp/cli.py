@@ -362,9 +362,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             drv_args["auto_refresh_minutes"] = args.auto_refresh
         out = svc.handle_bootstrap_drive(drv_args)
     elif args.command == "inject-secret":
-        out = svc.handle_inject_secret(
-            {"name": args.name, "slot": args.slot, "spec": args.spec}
-        )
+        out = svc.handle_inject_secret({"name": args.name, "slot": args.slot, "spec": args.spec})
     elif args.command == "delete":
         out = svc.handle_delete({"slot": args.slot, "runtime": args.runtime})
     else:
