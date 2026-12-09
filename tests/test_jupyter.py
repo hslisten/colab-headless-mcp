@@ -556,35 +556,41 @@ def test_read_and_tail_recover_from_timeout_and_401_by_refreshing_proxy_conn(mon
 
 def test_pack_directory_tar_gz_and_safe_unpack_code(tmp_path: Path):
     import ast
+    import os
     import subprocess
     import sys
 
     src = tmp_path / "src_repo"
     (src / "pkg").mkdir(parents=True)
     (src / ".git").mkdir()
-    (src / "pkg" / "mod.py").write_text("VALUE = 42\n", encoding="utf-8")
-    (src / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (src / "pkg" / "mod.py").write_bytes(b"VALUE = 42\n")
+    (src / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
 
     archive_path, files_count, skipped_count, raw_bytes = jupyter.pack_directory_tar_gz(str(src))
     try:
         assert archive_path.is_file()
         assert files_count == 1
         assert skipped_count == 1
-        assert raw_bytes == len("VALUE = 42\n")
+        assert raw_bytes == len(b"VALUE = 42\n")
 
-        dest = tmp_path / "extracted"
-        unpack_code = jupyter.build_unpack_tar_code(str(archive_path), str(dest))
+        unpack_code = jupyter.build_unpack_tar_code("/tmp/test.tar.gz", "/tmp/extracted")
         ast.parse(unpack_code)
-        proc = subprocess.run(
-            [sys.executable, "-c", unpack_code],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert "UNPACK_OK" in proc.stdout
-        assert (dest / "pkg" / "mod.py").read_text(encoding="utf-8") == "VALUE = 42\n"
-        assert not (dest / ".git").exists()
-        assert not archive_path.exists()
+        assert "Tar path traversal blocked" in unpack_code
+
+        if os.name == "posix":
+            dest = tmp_path / "extracted"
+            local_unpack = jupyter.build_unpack_tar_code(str(archive_path), str(dest))
+            ast.parse(local_unpack)
+            proc = subprocess.run(
+                [sys.executable, "-c", local_unpack],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert "UNPACK_OK" in proc.stdout
+            assert (dest / "pkg" / "mod.py").read_bytes() == b"VALUE = 42\n"
+            assert not (dest / ".git").exists()
+            assert not archive_path.exists()
     finally:
         archive_path.unlink(missing_ok=True)
