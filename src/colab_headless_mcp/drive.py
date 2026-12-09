@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import configparser
+import datetime as dt
 import json
+import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +16,8 @@ from colab_headless_mcp.config import redact_secrets
 
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 EPHEMERAL_SHM_RCLONE_CONF = "/dev/shm/.colab_rclone_ephemeral.conf"
+DEFAULT_MIN_TOKEN_TTL_S = 2400
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,36 @@ class EphemeralDriveConfig:
     raw_access_token: str
     team_drive: str = ""
     root_folder_id: str = ""
+    expiry: str = ""
+    ttl_seconds: int | None = None
+    refreshed: bool = False
+    local_drive_quota: str = ""
+
+
+def parse_rclone_expiry(expiry: str) -> dt.datetime | None:
+    """Parse an rclone RFC3339 token expiry timestamp into a timezone-aware UTC datetime."""
+    cleaned = expiry.strip()
+    if not cleaned:
+        return None
+    normalized = _FRAC_SECONDS_RE.sub(r"\1", cleaned)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def token_ttl_seconds(expiry: str, *, now: dt.datetime | None = None) -> int | None:
+    """Return remaining lifetime in seconds for an rclone token expiry string, or None."""
+    exp = parse_rclone_expiry(expiry)
+    if exp is None:
+        return None
+    ref = dt.datetime.now(dt.timezone.utc) if now is None else now.astimezone(dt.timezone.utc)
+    return int((exp - ref).total_seconds())
 
 
 def validate_remote_name(remote: str) -> str:
@@ -59,47 +94,136 @@ def resolve_rclone_conf(preferred: Path) -> Path:
     return preferred
 
 
+def _read_rclone_section(conf_path: Path, safe_remote: str) -> configparser.SectionProxy:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(conf_path, encoding="utf-8")
+    if safe_remote not in parser:
+        raise KeyError(f"Remote [{safe_remote}] not found in {conf_path}")
+    return parser[safe_remote]
+
+
+def _force_mint_via_isolated_config(
+    safe_remote: str,
+    section: configparser.SectionProxy,
+    raw_token: dict[str, object],
+) -> tuple[dict[str, object] | None, str]:
+    """Force local `rclone` to mint a fresh ~60m access token without mutating user config."""
+    forced_token = dict(raw_token)
+    forced_token["expiry"] = "1970-01-01T00:00:00Z"
+
+    tmp_parser = configparser.ConfigParser(interpolation=None)
+    tmp_section = dict(section.items())
+    tmp_section["token"] = json.dumps(forced_token)
+    tmp_parser[safe_remote] = tmp_section
+
+    with tempfile.TemporaryDirectory(prefix="colab-rclone-mint-") as tmp_dir:
+        tmp_conf = Path(tmp_dir) / "rclone.conf"
+        with tmp_conf.open("w", encoding="utf-8") as fh:
+            tmp_parser.write(fh)
+        if os.name == "posix":
+            os.chmod(tmp_conf, 0o600)
+
+        try:
+            proc = subprocess.run(
+                ["rclone", "--config", str(tmp_conf), "about", f"{safe_remote}:"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = redact_secrets((exc.stderr or exc.stdout or "").strip()[:240])
+            raise RuntimeError(
+                f"Local rclone force-refresh failed for '{safe_remote}:': {detail}"
+            ) from exc
+
+        local_quota = (getattr(proc, "stdout", "") or "").strip()
+        refreshed_section = _read_rclone_section(tmp_conf, safe_remote)
+        refreshed_token = json.loads(refreshed_section.get("token", "{}"))
+        if (
+            isinstance(refreshed_token, dict)
+            and str(refreshed_token.get("expiry", "")).strip() != "1970-01-01T00:00:00Z"
+            and str(refreshed_token.get("access_token", "")).strip()
+        ):
+            return refreshed_token, local_quota
+        return None, local_quota
+
+
 def mint_ephemeral_rclone_token(
     remote: str,
     rclone_conf_file: Path,
+    *,
+    min_ttl_seconds: int = DEFAULT_MIN_TOKEN_TTL_S,
+    force_refresh: bool = False,
+    now: dt.datetime | None = None,
 ) -> EphemeralDriveConfig:
     """Refresh local rclone credentials and extract ONLY the short-lived `access_token`.
 
-    The `refresh_token` and `client_secret` never leave the local machine.
+    When the cached local token has fewer than `min_ttl_seconds` remaining (or `force_refresh`
+    is set), forces a fresh ~60-minute access token via an isolated temporary config so Colab
+    never receives a nearly-expired token. The `refresh_token` and `client_secret` never leave
+    the local machine.
     """
     safe_remote = validate_remote_name(remote)
     conf_path = resolve_rclone_conf(rclone_conf_file)
     if not conf_path.is_file():
         raise FileNotFoundError(f"Local rclone config not found at {conf_path}")
 
+    section = _read_rclone_section(conf_path, safe_remote)
     try:
-        subprocess.run(
-            ["rclone", "about", f"{safe_remote}:"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = redact_secrets((exc.stderr or exc.stdout or "").strip()[:240])
-        raise RuntimeError(f"Local rclone refresh failed for '{safe_remote}:': {detail}") from exc
+        raw_token = json.loads(section.get("token", "{}"))
+    except json.JSONDecodeError:
+        raw_token = {}
+    if not isinstance(raw_token, dict):
+        raw_token = {}
 
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.read(conf_path, encoding="utf-8")
-    if safe_remote not in parser:
-        raise KeyError(f"Remote [{safe_remote}] not found in {conf_path}")
+    access_token = str(raw_token.get("access_token", "")).strip()
+    expiry_str = str(raw_token.get("expiry", "")).strip()
+    current_ttl = token_ttl_seconds(expiry_str, now=now)
+    min_ttl = max(0, int(min_ttl_seconds))
+    needs_refresh = (
+        force_refresh or not access_token or current_ttl is None or current_ttl < min_ttl
+    )
 
-    section = parser[safe_remote]
-    raw_token = json.loads(section.get("token", "{}"))
+    local_quota = ""
+    if needs_refresh:
+        has_refresh_token = bool(str(raw_token.get("refresh_token", "")).strip())
+        if has_refresh_token and (force_refresh or (current_ttl is not None and current_ttl > 0)):
+            minted, local_quota = _force_mint_via_isolated_config(safe_remote, section, raw_token)
+            if minted is not None:
+                raw_token = minted
+            else:
+                section = _read_rclone_section(conf_path, safe_remote)
+                raw_token = json.loads(section.get("token", "{}"))
+        else:
+            try:
+                proc = subprocess.run(
+                    ["rclone", "about", f"{safe_remote}:"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+            except subprocess.CalledProcessError as exc:
+                detail = redact_secrets((exc.stderr or exc.stdout or "").strip()[:240])
+                raise RuntimeError(
+                    f"Local rclone refresh failed for '{safe_remote}:': {detail}"
+                ) from exc
+            local_quota = (getattr(proc, "stdout", "") or "").strip()
+            section = _read_rclone_section(conf_path, safe_remote)
+            raw_token = json.loads(section.get("token", "{}"))
+
     access_token = str(raw_token.get("access_token", "")).strip()
     if not access_token:
         raise RuntimeError(f"No access_token available for rclone remote [{safe_remote}]")
 
+    final_expiry = str(raw_token.get("expiry", "")).strip()
+    final_ttl = token_ttl_seconds(final_expiry, now=now)
     sanitized_token = json.dumps(
         {
             "access_token": access_token,
             "token_type": raw_token.get("token_type", "Bearer"),
-            "expiry": raw_token.get("expiry", ""),
+            "expiry": final_expiry,
         }
     )
     scope = section.get("scope", "drive").strip() or "drive"
@@ -112,6 +236,10 @@ def mint_ephemeral_rclone_token(
         raw_access_token=access_token,
         team_drive=team_drive,
         root_folder_id=root_folder_id,
+        expiry=final_expiry,
+        ttl_seconds=final_ttl,
+        refreshed=needs_refresh,
+        local_drive_quota=local_quota,
     )
 
 
@@ -122,6 +250,7 @@ def build_drive_bootstrap_code(
     *,
     team_drive: str = "",
     root_folder_id: str = "",
+    verify_quota: bool = True,
 ) -> str:
     """Generate safe Colab kernel code to install SHA256-verified rclone and set RAM-only creds.
 
@@ -149,6 +278,13 @@ def build_drive_bootstrap_code(
     if root_folder_id:
         env_lines += f"    os.environ[{root_folder_key!r}] = {root_folder_id!r}\n"
 
+    verify_tail = (
+        f"_check = subprocess.run(['rclone', 'about', {remote_target!r}], "
+        "capture_output=True, text=True, check=True, timeout=30)\n"
+        "print(_check.stdout.strip())\n"
+        if verify_quota
+        else "print('OK')\n"
+    )
     return (
         "import configparser, hashlib, io, os, secrets as _sec, shutil, subprocess, "
         "urllib.request, zipfile\n"
@@ -156,7 +292,7 @@ def build_drive_bootstrap_code(
         "def _install_rclone():\n"
         "    if shutil.which('rclone') is not None:\n"
         "        return\n"
-        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.2'}\n"
+        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.3'}\n"
         "    try:\n"
         "        _ver_req = urllib.request.Request(\n"
         "            'https://downloads.rclone.org/version.txt', headers=_hdr\n"
@@ -232,7 +368,5 @@ def build_drive_bootstrap_code(
         "        os.environ.pop(_k, None)\n"
         "else:\n"
         f"{env_lines}"
-        f"_check = subprocess.run(['rclone', 'about', {remote_target!r}], "
-        "capture_output=True, text=True, check=True, timeout=30)\n"
-        "print(_check.stdout.strip())\n"
+        f"{verify_tail}"
     )

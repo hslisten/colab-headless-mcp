@@ -124,6 +124,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_drv.add_argument("--slot", default=None)
     p_drv.add_argument("--spec", default="auto")
     p_drv.add_argument("--remote", default="gdrive")
+    p_drv.add_argument(
+        "--min-ttl",
+        type=int,
+        default=None,
+        help="Minimum remaining token TTL in seconds before force-minting locally (default: 2400)",
+    )
+    p_drv.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Force-mint a fresh ~60m access token locally even if cached token is still valid",
+    )
+    p_drv.add_argument(
+        "--no-verify-quota",
+        action="store_true",
+        help="Skip remote `rclone about` verification on Colab for fast mid-job hot-refresh",
+    )
 
     p_sec = sub.add_parser("inject-secret", help="Inject an allowlisted secret into Colab RAM")
     p_sec.add_argument("--name", required=True)
@@ -235,9 +251,16 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             job_args["offset"] = args.offset
         out = svc.handle_job(job_args)
     elif args.command == "bootstrap-drive":
-        out = svc.handle_bootstrap_drive(
-            {"slot": args.slot, "spec": args.spec, "remote": args.remote}
-        )
+        drv_args: dict[str, object] = {
+            "slot": args.slot,
+            "spec": args.spec,
+            "remote": args.remote,
+            "force_refresh": bool(args.force_refresh),
+            "verify_quota": not bool(args.no_verify_quota),
+        }
+        if args.min_ttl is not None:
+            drv_args["min_ttl_seconds"] = args.min_ttl
+        out = svc.handle_bootstrap_drive(drv_args)
     elif args.command == "inject-secret":
         out = svc.handle_inject_secret(
             {"name": args.name, "slot": args.slot, "spec": args.spec}

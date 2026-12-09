@@ -375,11 +375,14 @@ def test_inspect_job_and_busy_drive_fast_fail(tmp_path: Path, monkeypatch, capsy
     monkeypatch.setattr(
         drive,
         "mint_ephemeral_rclone_token",
-        lambda remote, conf: drive.EphemeralDriveConfig(
+        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
             remote=remote,
             sanitized_token='{"access_token":"t"}',
             scope="drive",
             raw_access_token="t",
+            expiry="2026-12-08T13:00:00Z",
+            ttl_seconds=3600,
+            refreshed=True,
         ),
     )
     with pytest.raises(RuntimeError, match="currently busy"):
@@ -550,3 +553,96 @@ def test_cli_inspect_interrupt_restart_and_offset_logs(tmp_path: Path, monkeypat
     out_logs = json.loads(capsys.readouterr().out)
     assert out_logs["offset"] == 20
     assert out_logs["next_offset"] == 24
+
+
+def test_bootstrap_drive_exposes_ttl_metadata_and_fast_verify_quota_false(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from colab_headless_mcp import drive
+
+    service, client = _make_service(tmp_path)
+    service.handle_ensure_runtime({"slot": "dl", "spec": "cpu"})
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def fake_mint(remote, conf, **kw):
+        seen_kwargs.append(dict(kw))
+        return drive.EphemeralDriveConfig(
+            remote=remote,
+            sanitized_token='{"access_token":"tok_fresh"}',
+            scope="drive",
+            raw_access_token="tok_fresh",
+            expiry="2026-12-08T20:00:00Z",
+            ttl_seconds=3590,
+            refreshed=True,
+            local_drive_quota="Total: 20 TiB\nFree: 17 TiB",
+        )
+
+    monkeypatch.setattr(drive, "mint_ephemeral_rclone_token", fake_mint)
+    assert (
+        cli.main(
+            [
+                "bootstrap-drive",
+                "--slot",
+                "dl",
+                "--min-ttl",
+                "3000",
+                "--force-refresh",
+                "--no-verify-quota",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["token_expiry"] == "2026-12-08T20:00:00Z"
+    assert out["ttl_seconds"] == 3590
+    assert out["token_refreshed"] is True
+    assert out["verified_remote_quota"] is False
+    assert out["drive_quota"] == "Total: 20 TiB\nFree: 17 TiB"
+    assert seen_kwargs == [{"min_ttl_seconds": 3000, "force_refresh": True}]
+    exec_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
+    assert "'about'" not in exec_code
+
+
+def test_per_slot_lock_prevents_duplicate_vm_creation_on_concurrent_ensure(tmp_path: Path):
+    import threading
+    import time
+
+    service, client = _make_service(tmp_path)
+    orig_call_tool = client.call_tool
+
+    def slow_create(name: str, arguments=None, *, timeout_s=660):
+        if name == "create_runtime":
+            time.sleep(0.08)
+        return orig_call_tool(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = slow_create  # type: ignore[method-assign]
+
+    results: list[dict[str, Any]] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            results.append(service.handle_ensure_runtime({"slot": "shared", "spec": "cpu"}))
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert len(results) == 2
+    assert results[0]["runtime"] == results[1]["runtime"]
+    assert sum(1 for name, _ in client.calls if name == "create_runtime") == 1
+    assert sorted(r["reused_runtime"] for r in results) == [False, True]

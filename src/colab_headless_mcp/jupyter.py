@@ -437,6 +437,71 @@ def download_directory(
     }
 
 
+def _refresh_connection_info(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+) -> dict[str, str]:
+    try:
+        return client.get_connection_info(runtime_name, force_refresh=True)
+    except TypeError:
+        return client.get_connection_info(runtime_name)
+
+
+def _jupyter_files_get(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    encoded_rel: str,
+    *,
+    conn: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout_s: int = 30,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
+) -> tuple[int, dict[str, str], bytes, dict[str, str]]:
+    """GET `/files/<rel>` with transient timeout/5xx retry and stale proxy JWT refresh."""
+    info = client.get_connection_info(runtime_name) if conn is None else conn
+    attempts = max(1, int(retries))
+    refreshed_auth = False
+
+    for attempt in range(attempts):
+        headers = _jupyter_headers(info["token"])
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(
+            f"{info['url']}/files/{encoded_rel}",
+            headers=headers,
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                resp_headers = {
+                    k.lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()
+                }
+                status, body = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            resp_headers = {k.lower(): str(v) for k, v in (exc.headers or {}).items()}
+            status, body = exc.code, exc.read()
+        except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError):
+            if attempt + 1 < attempts:
+                info = _refresh_connection_info(client, runtime_name)
+                if _retry_delay_s > 0:
+                    time.sleep(_retry_delay_s * (2**attempt))
+                continue
+            raise
+
+        if status in (401, 403) and not refreshed_auth and attempt + 1 < attempts:
+            refreshed_auth = True
+            info = _refresh_connection_info(client, runtime_name)
+            continue
+        if status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+            if _retry_delay_s > 0:
+                time.sleep(_retry_delay_s * (2**attempt))
+            continue
+        return status, resp_headers, body, info
+
+    raise RuntimeError(f"GET /files/{encoded_rel} exhausted {attempts} attempts")
+
+
 def list_kernels(
     client: ColabUpstreamClient,
     runtime_name: str,
@@ -447,6 +512,10 @@ def list_kernels(
     conn = client.get_connection_info(runtime_name)
     token = conn["token"]
     status, body = _jupyter_request(f"{conn['url']}/api/kernels", token, timeout_s=timeout_s)
+    if status in (401, 403):
+        conn = _refresh_connection_info(client, runtime_name)
+        token = conn["token"]
+        status, body = _jupyter_request(f"{conn['url']}/api/kernels", token, timeout_s=timeout_s)
     if status != 200:
         detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
         raise RuntimeError(f"GET /api/kernels failed ({status}): {detail}")
@@ -589,6 +658,15 @@ def list_remote_dir(
         else f"{conn['url']}/api/contents?content=1"
     )
     status, body = _jupyter_request(url, token, timeout_s=timeout_s)
+    if status in (401, 403):
+        conn = _refresh_connection_info(client, runtime_name)
+        token = conn["token"]
+        url = (
+            f"{conn['url']}/api/contents/{_encode_rel_path(rel)}?content=1"
+            if rel
+            else f"{conn['url']}/api/contents?content=1"
+        )
+        status, body = _jupyter_request(url, token, timeout_s=timeout_s)
     if status == 404:
         raise FileNotFoundError(f"Remote path not found: {display_path}")
     if status != 200:
@@ -635,31 +713,31 @@ def read_remote_bytes(
     *,
     conn: dict[str, str] | None = None,
     timeout_s: int = 30,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
 ) -> bytes:
     """Read a small remote file via `/files` (with `/api/contents` fallback, non-blocking)."""
     rel = normalize_remote_path(remote_path)
-    info = client.get_connection_info(runtime_name) if conn is None else conn
-    token = info["token"]
     encoded_rel = _encode_rel_path(rel)
-
-    req = urllib.request.Request(
-        f"{info['url']}/files/{encoded_rel}",
-        headers=_jupyter_headers(token),
-        method="GET",
+    files_status, _headers, body, info = _jupyter_files_get(
+        client,
+        runtime_name,
+        encoded_rel,
+        conn=conn,
+        timeout_s=timeout_s,
+        retries=retries,
+        _retry_delay_s=_retry_delay_s,
     )
-    files_status = 0
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            if resp.status == 200:
-                return resp.read()
-            files_status = resp.status
-    except urllib.error.HTTPError as exc:
-        files_status = exc.code
+    if files_status == 200:
+        return body
 
+    token = info["token"]
     status2, raw2 = _jupyter_request(
         f"{info['url']}/api/contents/{encoded_rel}?content=1",
         token,
         timeout_s=timeout_s,
+        retries=retries,
+        _retry_delay_s=_retry_delay_s,
     )
     if status2 == 404:
         raise FileNotFoundError(f"Remote file not found: /{rel}")
@@ -681,51 +759,54 @@ def tail_remote_file(
     tail_bytes: int = 16384,
     conn: dict[str, str] | None = None,
     timeout_s: int = 30,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
 ) -> dict[str, Any]:
     """Read the last `tail_bytes` of a remote file via HTTP Range (non-blocking)."""
     n_bytes = int(tail_bytes)
     if n_bytes < 1 or n_bytes > MAX_TAIL_BYTES:
         raise ValueError(f"tail_bytes must be between 1 and {MAX_TAIL_BYTES}, got {n_bytes}")
     rel = normalize_remote_path(remote_path)
-    info = client.get_connection_info(runtime_name) if conn is None else conn
-    token = info["token"]
     encoded_rel = _encode_rel_path(rel)
 
-    headers = _jupyter_headers(token)
-    headers["Range"] = f"bytes=-{n_bytes}"
-    req = urllib.request.Request(
-        f"{info['url']}/files/{encoded_rel}",
-        headers=headers,
-        method="GET",
+    status, resp_headers, raw, info = _jupyter_files_get(
+        client,
+        runtime_name,
+        encoded_rel,
+        conn=conn,
+        extra_headers={"Range": f"bytes=-{n_bytes}"},
+        timeout_s=timeout_s,
+        retries=retries,
+        _retry_delay_s=_retry_delay_s,
     )
-    data: bytes | None = None
-    total_bytes: int | None = None
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read()
-            if resp.status == 206:
-                content_range = str(resp.headers.get("Content-Range", "") or "")
-                match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
-                total_bytes = int(match.group(1)) if match else len(raw)
-                data = raw
-            else:
-                total_bytes = len(raw)
-                data = raw[-n_bytes:]
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise FileNotFoundError(f"Remote file not found: /{rel}") from exc
-        if exc.code == 416:
-            # Empty file or negative range larger than file: fall back to plain read.
-            full = read_remote_bytes(
-                client, runtime_name, remote_path, conn=info, timeout_s=timeout_s
-            )
-            total_bytes = len(full)
-            data = full[-n_bytes:]
-        else:
-            detail = redact_secrets(exc.read().decode("utf-8", "replace")[:240], (token,))
-            raise RuntimeError(f"Tail /{rel} failed ({exc.code}): {detail}") from exc
+    token = info["token"]
+    if status == 206:
+        content_range = resp_headers.get("content-range", "")
+        match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
+        total_bytes = int(match.group(1)) if match else len(raw)
+        data = raw
+    elif status == 200:
+        total_bytes = len(raw)
+        data = raw[-n_bytes:]
+    elif status == 404:
+        raise FileNotFoundError(f"Remote file not found: /{rel}")
+    elif status == 416:
+        # Empty file or negative range larger than file: fall back to plain read.
+        full = read_remote_bytes(
+            client,
+            runtime_name,
+            remote_path,
+            conn=info,
+            timeout_s=timeout_s,
+            retries=retries,
+            _retry_delay_s=_retry_delay_s,
+        )
+        total_bytes = len(full)
+        data = full[-n_bytes:]
+    else:
+        detail = redact_secrets(raw.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"Tail /{rel} failed ({status}): {detail}")
 
-    assert data is not None and total_bytes is not None
     text = redact_secrets(data.decode("utf-8", errors="replace"), (token,))
     return {
         "ok": True,
@@ -748,6 +829,8 @@ def read_remote_range(
     max_bytes: int = 16384,
     conn: dict[str, str] | None = None,
     timeout_s: int = 30,
+    retries: int = 3,
+    _retry_delay_s: float = 0.5,
 ) -> dict[str, Any]:
     """Read up to `max_bytes` starting at byte `offset` via HTTP Range (non-blocking)."""
     start_offset = int(offset)
@@ -757,49 +840,51 @@ def read_remote_range(
     if n_bytes < 1 or n_bytes > MAX_TAIL_BYTES:
         raise ValueError(f"max_bytes must be between 1 and {MAX_TAIL_BYTES}, got {n_bytes}")
     rel = normalize_remote_path(remote_path)
-    info = client.get_connection_info(runtime_name) if conn is None else conn
-    token = info["token"]
     encoded_rel = _encode_rel_path(rel)
 
     end_offset = start_offset + n_bytes - 1
-    headers = _jupyter_headers(token)
-    headers["Range"] = f"bytes={start_offset}-{end_offset}"
-    req = urllib.request.Request(
-        f"{info['url']}/files/{encoded_rel}",
-        headers=headers,
-        method="GET",
+    status, resp_headers, raw, info = _jupyter_files_get(
+        client,
+        runtime_name,
+        encoded_rel,
+        conn=conn,
+        extra_headers={"Range": f"bytes={start_offset}-{end_offset}"},
+        timeout_s=timeout_s,
+        retries=retries,
+        _retry_delay_s=_retry_delay_s,
     )
-    data: bytes
-    total_bytes: int
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read()
-            if resp.status == 206:
-                content_range = str(resp.headers.get("Content-Range", "") or "")
-                match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
-                total_bytes = int(match.group(1)) if match else start_offset + len(raw)
-                data = raw
-            else:
-                total_bytes = len(raw)
-                data = raw[start_offset : start_offset + n_bytes]
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise FileNotFoundError(f"Remote file not found: /{rel}") from exc
-        if exc.code == 416:
-            content_range = str(exc.headers.get("Content-Range", "") if exc.headers else "")
-            match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
-            if match:
-                total_bytes = int(match.group(1))
-                data = b""
-            else:
-                full = read_remote_bytes(
-                    client, runtime_name, remote_path, conn=info, timeout_s=timeout_s
-                )
-                total_bytes = len(full)
-                data = full[start_offset : start_offset + n_bytes]
+    token = info["token"]
+    if status == 206:
+        content_range = resp_headers.get("content-range", "")
+        match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
+        total_bytes = int(match.group(1)) if match else start_offset + len(raw)
+        data = raw
+    elif status == 200:
+        total_bytes = len(raw)
+        data = raw[start_offset : start_offset + n_bytes]
+    elif status == 404:
+        raise FileNotFoundError(f"Remote file not found: /{rel}")
+    elif status == 416:
+        content_range = resp_headers.get("content-range", "")
+        match = _CONTENT_RANGE_TOTAL_RE.search(content_range)
+        if match:
+            total_bytes = int(match.group(1))
+            data = b""
         else:
-            detail = redact_secrets(exc.read().decode("utf-8", "replace")[:240], (token,))
-            raise RuntimeError(f"Range read /{rel} failed ({exc.code}): {detail}") from exc
+            full = read_remote_bytes(
+                client,
+                runtime_name,
+                remote_path,
+                conn=info,
+                timeout_s=timeout_s,
+                retries=retries,
+                _retry_delay_s=_retry_delay_s,
+            )
+            total_bytes = len(full)
+            data = full[start_offset : start_offset + n_bytes]
+    else:
+        detail = redact_secrets(raw.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"Range read /{rel} failed ({status}): {detail}")
 
     if start_offset <= total_bytes:
         next_offset = min(total_bytes, start_offset + len(data))

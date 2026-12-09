@@ -6,6 +6,7 @@ import base64
 import contextlib
 import http.client
 import json
+import threading
 import time
 import urllib.error
 import uuid
@@ -157,6 +158,24 @@ class ColabService:
             if state is None
             else state
         )
+        self._slot_locks_guard = threading.Lock()
+        self._slot_locks: dict[str, threading.RLock] = {}
+
+    def _slot_lock(self, slot_key: str) -> threading.RLock:
+        key = slot_key.strip() or "__default__"
+        with self._slot_locks_guard:
+            lock = self._slot_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._slot_locks[key] = lock
+            return lock
+
+    def _resolve_lock_key(self, slot: str | None, spec: str = "auto") -> str:
+        if slot and slot.strip():
+            return slot.strip()
+        reg = self.state.load()
+        _, is_alias = parse_spec_candidates(spec)
+        return resolve_slot_key(reg, None, "auto" if is_alias else spec)
 
     def _eligible_specs_set(self) -> set[str] | None:
         res = self.client.call_tool("list_runtime_specs", {}, timeout_s=60)
@@ -290,6 +309,25 @@ class ColabService:
         slot: str | None = None,
     ) -> dict[str, Any]:
         requested_candidates, is_alias = parse_spec_candidates(spec)
+        lock_key = self._resolve_lock_key(slot, spec)
+        with self._slot_lock(lock_key):
+            return self._ensure_runtime_and_session_locked(
+                spec=spec,
+                new_session=new_session,
+                slot=slot,
+                requested_candidates=requested_candidates,
+                is_alias=is_alias,
+            )
+
+    def _ensure_runtime_and_session_locked(
+        self,
+        *,
+        spec: str,
+        new_session: bool,
+        slot: str | None,
+        requested_candidates: tuple[str, ...],
+        is_alias: bool,
+    ) -> dict[str, Any]:
         reg = self.state.load()
         slots = reg.get("slots") or {}
         slot_key = resolve_slot_key(reg, slot, "auto" if is_alias else spec)
@@ -699,20 +737,24 @@ class ColabService:
             workdir = str(args["workdir"]) if args.get("workdir") else None
             spec = str(args.get("spec", "auto")).strip() or "auto"
             slot = args.get("slot")
-            ensured = self.ensure_runtime_and_session(
-                spec=spec,
-                new_session=False,
-                slot=str(slot) if slot else None,
-            )
-            if self._probe_kernel_state(ensured["runtime"]) == "busy":
-                raise RuntimeError(
-                    f"Main Jupyter kernel on {ensured['runtime']} is currently busy; "
-                    "wait for it to finish or use a separate slot before starting a new job."
+            slot_str = str(slot) if slot else None
+            with self._slot_lock(self._resolve_lock_key(slot_str, spec)):
+                ensured = self.ensure_runtime_and_session(
+                    spec=spec,
+                    new_session=False,
+                    slot=slot_str,
                 )
-            start_code = jobs.build_job_start_code(
-                job_id, code, script_args=script_args, workdir=workdir
-            )
-            exec_res = self.execute_in_session(ensured["session"], start_code, max_continuations=1)
+                if self._probe_kernel_state(ensured["runtime"]) == "busy":
+                    raise RuntimeError(
+                        f"Main Jupyter kernel on {ensured['runtime']} is currently busy; "
+                        "wait for it to finish or use a separate slot before starting a new job."
+                    )
+                start_code = jobs.build_job_start_code(
+                    job_id, code, script_args=script_args, workdir=workdir
+                )
+                exec_res = self.execute_in_session(
+                    ensured["session"], start_code, max_continuations=1
+                )
             if not exec_res["ok"]:
                 detail = exec_res["stderr"] or exec_res["error"] or "failed to launch job"
                 raise RuntimeError(f"Failed to start detached job {job_id!r}: {detail}")
@@ -763,18 +805,21 @@ class ColabService:
         if action == "kill":
             force = bool(args.get("force", False))
             slot = args.get("slot")
-            if self._probe_kernel_state(runtime_name) == "busy":
-                raise RuntimeError(
-                    f"Main Jupyter kernel on {runtime_name} is currently busy; "
-                    "interrupt it via colab_inspect(action='interrupt') or wait before killing "
-                    f"job {job_id!r}."
+            slot_str = str(slot) if slot else None
+            lock_key = slot_str or runtime_name
+            with self._slot_lock(lock_key):
+                if self._probe_kernel_state(runtime_name) == "busy":
+                    raise RuntimeError(
+                        f"Main Jupyter kernel on {runtime_name} is currently busy; "
+                        "interrupt it via colab_inspect(action='interrupt') or wait before killing "
+                        f"job {job_id!r}."
+                    )
+                session_name = self._resolve_session_for_runtime(
+                    runtime_name,
+                    slot=slot_str,
                 )
-            session_name = self._resolve_session_for_runtime(
-                runtime_name,
-                slot=str(slot) if slot else None,
-            )
-            kill_code = jobs.build_job_kill_code(job_id, force=force)
-            exec_res = self.execute_in_session(session_name, kill_code, max_continuations=1)
+                kill_code = jobs.build_job_kill_code(job_id, force=force)
+                exec_res = self.execute_in_session(session_name, kill_code, max_continuations=1)
             if not exec_res["ok"]:
                 detail = exec_res["stderr"] or exec_res["error"] or "failed to kill job"
                 raise RuntimeError(f"Failed to kill job {job_id!r}: {detail}")
@@ -790,39 +835,55 @@ class ColabService:
 
     def handle_bootstrap_drive(self, args: dict[str, Any]) -> dict[str, Any]:
         remote = drive.validate_remote_name(str(args.get("remote", "gdrive")) or "gdrive")
-        cfg = drive.mint_ephemeral_rclone_token(remote, self.settings.rclone_conf_file)
+        min_ttl_raw = args.get("min_ttl_seconds")
+        min_ttl_seconds = (
+            drive.DEFAULT_MIN_TOKEN_TTL_S if min_ttl_raw is None else max(0, int(min_ttl_raw))
+        )
+        force_refresh = bool(args.get("force_refresh", False))
+        verify_quota = bool(args.get("verify_quota", True))
+        cfg = drive.mint_ephemeral_rclone_token(
+            remote,
+            self.settings.rclone_conf_file,
+            min_ttl_seconds=min_ttl_seconds,
+            force_refresh=force_refresh,
+        )
+        spec = str(args.get("spec", "auto")).strip() or "auto"
         slot = args.get("slot")
-        ensured = self.ensure_runtime_and_session(
-            spec=str(args.get("spec", "auto")),
-            new_session=False,
-            slot=str(slot) if slot else None,
-        )
-        if self._probe_kernel_state(ensured["runtime"]) == "busy":
-            raise RuntimeError(
-                f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot inject "
-                "Drive token into a blocked kernel. Use `colab_job` for long tasks so the main "
-                "kernel stays idle for live token refreshes."
+        slot_str = str(slot) if slot else None
+        with self._slot_lock(self._resolve_lock_key(slot_str, spec)):
+            ensured = self.ensure_runtime_and_session(
+                spec=spec,
+                new_session=False,
+                slot=slot_str,
             )
-        bootstrap_code = drive.build_drive_bootstrap_code(
-            cfg.remote,
-            cfg.sanitized_token,
-            cfg.scope,
-            team_drive=cfg.team_drive,
-            root_folder_id=cfg.root_folder_id,
-        )
-        exec_res = self.execute_in_session(
-            ensured["session"],
-            bootstrap_code,
-            max_continuations=1,
-            redact_values=(cfg.raw_access_token, cfg.sanitized_token),
-        )
+            if self._probe_kernel_state(ensured["runtime"]) == "busy":
+                raise RuntimeError(
+                    f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot "
+                    "inject Drive token into a blocked kernel. Use `colab_job` for long tasks "
+                    "so the main kernel stays idle for live token refreshes."
+                )
+            bootstrap_code = drive.build_drive_bootstrap_code(
+                cfg.remote,
+                cfg.sanitized_token,
+                cfg.scope,
+                team_drive=cfg.team_drive,
+                root_folder_id=cfg.root_folder_id,
+                verify_quota=verify_quota,
+            )
+            exec_res = self.execute_in_session(
+                ensured["session"],
+                bootstrap_code,
+                max_continuations=1,
+                redact_values=(cfg.raw_access_token, cfg.sanitized_token),
+            )
         if not exec_res["ok"]:
             detail = redact_secrets(
                 str(exec_res["stderr"] or exec_res["error"] or "unknown error"),
                 (cfg.raw_access_token, cfg.sanitized_token),
             )
             raise RuntimeError(f"Drive bootstrap failed in Colab: {detail}")
-        return {
+        quota_text = exec_res["stdout"].strip() if verify_quota else cfg.local_drive_quota
+        out: dict[str, Any] = {
             "ok": True,
             "slot": ensured["slot"],
             "runtime": ensured["runtime"],
@@ -830,24 +891,33 @@ class ColabService:
             "remote": cfg.remote,
             "mode": "ephemeral_access_token_in_ram_only",
             "rclone_config": drive.EPHEMERAL_SHM_RCLONE_CONF,
-            "drive_quota": exec_res["stdout"].strip(),
+            "token_expiry": cfg.expiry,
+            "ttl_seconds": cfg.ttl_seconds,
+            "token_refreshed": cfg.refreshed,
+            "verified_remote_quota": verify_quota,
         }
+        if quota_text:
+            out["drive_quota"] = quota_text
+        return out
 
     def handle_inject_secret(self, args: dict[str, Any]) -> dict[str, Any]:
         env_name, secret_value = secrets.resolve_allowlisted_secret(str(args.get("name", "")))
+        spec = str(args.get("spec", "auto")).strip() or "auto"
         slot = args.get("slot")
-        ensured = self.ensure_runtime_and_session(
-            spec=str(args.get("spec", "auto")),
-            new_session=False,
-            slot=str(slot) if slot else None,
-        )
-        inject_code = secrets.build_secret_inject_code(env_name, secret_value)
-        exec_res = self.execute_in_session(
-            ensured["session"],
-            inject_code,
-            max_continuations=1,
-            redact_values=(secret_value,),
-        )
+        slot_str = str(slot) if slot else None
+        with self._slot_lock(self._resolve_lock_key(slot_str, spec)):
+            ensured = self.ensure_runtime_and_session(
+                spec=spec,
+                new_session=False,
+                slot=slot_str,
+            )
+            inject_code = secrets.build_secret_inject_code(env_name, secret_value)
+            exec_res = self.execute_in_session(
+                ensured["session"],
+                inject_code,
+                max_continuations=1,
+                redact_values=(secret_value,),
+            )
         if not exec_res["ok"]:
             raise RuntimeError(f"Failed to inject secret {env_name!r} into Colab session")
         return {
@@ -891,21 +961,28 @@ class ColabService:
     def handle_delete(self, args: dict[str, Any]) -> dict[str, Any]:
         target = args.get("runtime")
         slot = args.get("slot")
+        slot_str = str(slot) if slot else None
         runtime_name = resolve_runtime_name(
             self.state,
             str(target) if target else None,
-            str(slot) if slot else None,
+            slot_str,
         )
-        res = self.client.call_tool("delete_runtime", {"name": runtime_name}, timeout_s=60)
+        with self._slot_lock(slot_str or runtime_name):
+            res = self.client.call_tool("delete_runtime", {"name": runtime_name}, timeout_s=60)
+            invalidate = getattr(self.client, "invalidate_connection_info", None)
+            if callable(invalidate):
+                invalidate(runtime_name)
 
-        def _remove(current: dict[str, Any]) -> list[str]:
-            cur_slots = current.get("slots") or {}
-            removed = [k for k, v in list(cur_slots.items()) if v.get("runtime") == runtime_name]
-            for key in removed:
-                cur_slots.pop(key, None)
-            return removed
+            def _remove(current: dict[str, Any]) -> list[str]:
+                cur_slots = current.get("slots") or {}
+                removed = [
+                    k for k, v in list(cur_slots.items()) if v.get("runtime") == runtime_name
+                ]
+                for key in removed:
+                    cur_slots.pop(key, None)
+                return removed
 
-        removed_slots = self.state.update(_remove)
+            removed_slots = self.state.update(_remove)
         return {
             "ok": not res["is_error"],
             "deleted": runtime_name,
@@ -1214,8 +1291,10 @@ class ColabService:
                 "description": (
                     "Install rclone inside the Colab runtime and write ONLY a short-lived (~1h) "
                     "OAuth access_token minted from local rclone into RAM-only /dev/shm (0600). "
-                    "Re-calling mid-job hot-refreshes tokens for running detached colab_job "
-                    "subprocesses without restarting. No refresh_token ever leaves localhost."
+                    "Automatically force-mints a fresh ~60m token when the local cached token has "
+                    "less than min_ttl_seconds (default: 2400s) remaining, and returns "
+                    "token_expiry + ttl_seconds. Pass verify_quota=false for fast mid-job hot "
+                    "refreshes. No refresh_token ever leaves localhost."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1223,6 +1302,28 @@ class ColabService:
                         "remote": {
                             "type": "string",
                             "description": "Local rclone remote name (default: gdrive)",
+                        },
+                        "min_ttl_seconds": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Minimum remaining token lifetime in seconds before forcing a "
+                                "fresh OAuth mint locally (default: 2400)"
+                            ),
+                        },
+                        "force_refresh": {
+                            "type": "boolean",
+                            "description": (
+                                "Always mint a fresh ~60m access_token locally even if the cached "
+                                "token is still valid (default: false)"
+                            ),
+                        },
+                        "verify_quota": {
+                            "type": "boolean",
+                            "description": (
+                                "Run remote `rclone about` on Colab to verify Drive quota "
+                                "(default: true; set false for fast ~2s mid-job hot-refresh)"
+                            ),
                         },
                         "spec": {
                             "type": "string",

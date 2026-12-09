@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import http.client
 import json
+import re
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -20,6 +23,29 @@ from colab_headless_mcp.config import (
     redact_secrets,
 )
 
+_IDEMPOTENT_READ_TOOLS: frozenset[str] = frozenset(
+    {"get_runtime", "list_runtimes", "get_subscription", "list_runtime_specs"}
+)
+_CONN_CACHE_MAX_TTL_S = 300.0
+_CONN_EXPIRY_MARGIN_S = 120.0
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _parse_iso_epoch(raw: str) -> float | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    normalized = _FRAC_SECONDS_RE.sub(r"\1", cleaned)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
 
 class ColabUpstreamClient:
     """JSON-RPC 2.0 Streamable HTTP client with automatic 401 and session recovery."""
@@ -29,6 +55,8 @@ class ColabUpstreamClient:
         self._endpoint = endpoint
         self._session_id: str | None = None
         self._session_lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._conn_cache: dict[str, tuple[float, dict[str, str]]] = {}
 
     def _raw_post(
         self,
@@ -187,13 +215,40 @@ class ColabUpstreamClient:
         arguments: dict[str, Any] | None = None,
         *,
         timeout_s: int = 660,
+        _retry_delay_s: float = 0.5,
     ) -> dict[str, Any]:
         self.ensure_initialized()
-        resp = self.rpc(
-            "tools/call",
-            {"name": name, "arguments": arguments or {}},
-            timeout_s=timeout_s,
-        )
+        attempts = 2 if name in _IDEMPOTENT_READ_TOOLS else 1
+        resp: dict[str, Any] | None = None
+        for attempt in range(attempts):
+            try:
+                resp = self.rpc(
+                    "tools/call",
+                    {"name": name, "arguments": arguments or {}},
+                    timeout_s=timeout_s,
+                )
+                break
+            except (
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                urllib.error.URLError,
+                RuntimeError,
+            ) as exc:
+                is_transient_runtime_err = isinstance(exc, RuntimeError) and any(
+                    marker in str(exc).lower()
+                    for marker in ("http 502", "http 503", "http 504", "incompleteread")
+                )
+                retryable = not isinstance(exc, RuntimeError) or is_transient_runtime_err
+                if retryable and attempt + 1 < attempts:
+                    if _retry_delay_s > 0:
+                        time.sleep(_retry_delay_s)
+                    continue
+                raise
+
+        if name == "delete_runtime" and isinstance(arguments, dict) and arguments.get("name"):
+            self.invalidate_connection_info(str(arguments["name"]))
+
         result = (resp or {}).get("result") or {}
         content_items = result.get("content") or []
         text = "\n".join(
@@ -211,10 +266,34 @@ class ColabUpstreamClient:
             "is_error": bool(result.get("isError")),
         }
 
-    def get_connection_info(self, runtime_name: str) -> dict[str, str]:
+    def invalidate_connection_info(self, runtime_name: str | None = None) -> None:
+        """Clear cached Jupyter proxy connectionInfo for one runtime or all runtimes."""
+        with self._conn_lock:
+            if runtime_name is None:
+                self._conn_cache.clear()
+                return
+            full_name = (
+                runtime_name
+                if runtime_name.startswith("runtimes/")
+                else f"runtimes/{runtime_name}"
+            )
+            self._conn_cache.pop(full_name, None)
+
+    def get_connection_info(
+        self,
+        runtime_name: str,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, str]:
         full_name = (
             runtime_name if runtime_name.startswith("runtimes/") else f"runtimes/{runtime_name}"
         )
+        if not force_refresh:
+            with self._conn_lock:
+                cached = self._conn_cache.get(full_name)
+                if cached is not None and time.monotonic() < cached[0]:
+                    return dict(cached[1])
+
         res = self.call_tool("get_runtime", {"name": full_name}, timeout_s=60)
         structured = res.get("structured") or {}
         conn = structured.get("connectionInfo") or {}
@@ -225,4 +304,14 @@ class ColabUpstreamClient:
                 f"get_runtime returned no connectionInfo for {full_name}: "
                 f"{redact_secrets(res['text'][:240])}"
             )
-        return {"url": url, "token": token, "expire_time": str(conn.get("expireTime", ""))}
+        expire_time = str(conn.get("expireTime", ""))
+        info = {"url": url, "token": token, "expire_time": expire_time}
+
+        ttl_s = _CONN_CACHE_MAX_TTL_S
+        exp_epoch = _parse_iso_epoch(expire_time)
+        if exp_epoch is not None:
+            ttl_s = min(ttl_s, exp_epoch - time.time() - _CONN_EXPIRY_MARGIN_S)
+        if ttl_s > 5.0:
+            with self._conn_lock:
+                self._conn_cache[full_name] = (time.monotonic() + ttl_s, dict(info))
+        return info

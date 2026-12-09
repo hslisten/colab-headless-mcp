@@ -2,6 +2,17 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.3.1] - 2026-12-09
+
+### Added
+- **Guaranteed fresh Drive tokens (`colab_bootstrap_drive`)**: parses the local `rclone` OAuth `expiry` timestamp (including Go nanosecond RFC3339 offsets) and automatically force-mints a brand-new ~60-minute `access_token` via an isolated `0600` temporary config whenever remaining TTL is below `min_ttl_seconds` (default: `2400` s / 40 min) or `force_refresh=true` — without mutating `~/.config/rclone/rclone.conf` or letting `refresh_token` leave localhost. Responses now include `token_expiry`, `ttl_seconds`, `token_refreshed`, and `verified_remote_quota`.
+- **Fast mid-job Drive token hot-refresh (`verify_quota=false`)**: optional `verify_quota=false` (CLI `--no-verify-quota`) skips the redundant remote `rclone about` probe on Colab during live mid-job refreshes and reuses locally captured quota info.
+- **Per-slot serialization lock (`ColabService`)**: serializes concurrent lifecycle/kernel-mutating calls targeting the same slot (`ensure_runtime`, `bootstrap_drive`, `inject_secret`, `job start/kill`, `delete`) to prevent duplicate VM creation and kernel races while keeping read-only inspection (`colab_inspect`, `colab_job status/logs/list`) completely non-blocking.
+- **Short-lived `connectionInfo` cache**: `ColabUpstreamClient.get_connection_info` caches proxy URLs/JWTs up to 5 minutes (bounded 120 s before `expireTime`) with automatic invalidation on `delete_runtime` or proxy auth/timeout errors, eliminating redundant back-to-back `get_runtime` RPCs.
+
+### Fixed
+- **Non-blocking REST read retries (`jupyter.py` & `client.py`)**: `read_remote_bytes`, `tail_remote_file`, and `read_remote_range` (backing `colab_job status/logs/list` and `colab_inspect tail`) now automatically retry transient `TimeoutError` / `URLError` / `502`–`504` errors and refresh stale `connectionInfo` proxy JWTs on `401`/`403` or timeout; `list_kernels` and `list_remote_dir` similarly recover on stale `401`/`403`; idempotent upstream read RPCs (`get_runtime`, `list_runtimes`, `get_subscription`, `list_runtime_specs`) retry once on transient read timeouts.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

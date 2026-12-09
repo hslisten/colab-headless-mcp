@@ -164,7 +164,7 @@ Or zero-install with `uvx`:
 | `colab_run_script` | Execute a local `.py` file as `__main__` on Colab and remove the temp file on exit |
 | `colab_upload` | Upload local files (or directories with `recursive=true` and default `.git`/`__pycache__`/`.venv` excludes) directly to Colab via 4 MiB Jupyter chunks with retry |
 | `colab_download` | Stream-download files (or directories with `recursive=true`) from Colab atomically via staging `.part` files with retry |
-| `colab_bootstrap_drive` | *(Optional; requires local `rclone`)* Install SHA256-verified `rclone` on Colab and hot-refresh a short-lived (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) |
+| `colab_bootstrap_drive` | *(Optional; requires local `rclone`)* Install SHA256-verified `rclone` on Colab and hot-refresh a guaranteed-fresh (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) with `min_ttl_seconds`, `force_refresh`, `verify_quota=false`, and `token_expiry` / `ttl_seconds` reporting |
 | `colab_inject_secret` | Inject an operator-allowlisted secret into Colab kernel RAM without exposing values in prompts or logs |
 | `colab_list` | List sanitized active Colab runtimes alongside local slots (`uptime_minutes`, `stale`, `kernel_state`, optional `prune_stale=true`) |
 | `colab_delete` | Destroy a runtime immediately to stop compute-unit billing |

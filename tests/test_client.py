@@ -164,3 +164,66 @@ def test_ensure_initialized_is_thread_safe_and_initializes_once(monkeypatch):
 
     assert init_calls == 1
     assert client._session_id == "shared-sid"
+
+
+def test_connection_info_cache_refresh_and_invalidation(monkeypatch):
+    tokens = DummyTokens()
+    client = ColabUpstreamClient(tokens, endpoint="https://example.invalid/mcp")
+    get_rt_calls = 0
+
+    def fake_call_tool(name: str, arguments=None, *, timeout_s=660, _retry_delay_s=0.5):
+        nonlocal get_rt_calls
+        assert name == "get_runtime"
+        get_rt_calls += 1
+        return {
+            "text": "",
+            "structured": {
+                "connectionInfo": {
+                    "url": "https://rt.colab.dev",
+                    "token": f"proxy_tok_{get_rt_calls}",
+                    "expireTime": "2099-01-01T00:00:00Z",
+                }
+            },
+            "is_error": False,
+        }
+
+    monkeypatch.setattr(client, "call_tool", fake_call_tool)
+    first = client.get_connection_info("runtimes/r1")
+    second = client.get_connection_info("runtimes/r1")
+    assert first["token"] == "proxy_tok_1"
+    assert second["token"] == "proxy_tok_1"
+    assert get_rt_calls == 1
+
+    forced = client.get_connection_info("runtimes/r1", force_refresh=True)
+    assert forced["token"] == "proxy_tok_2"
+    assert get_rt_calls == 2
+
+    client.invalidate_connection_info("runtimes/r1")
+    after_inv = client.get_connection_info("runtimes/r1")
+    assert after_inv["token"] == "proxy_tok_3"
+    assert get_rt_calls == 3
+
+
+def test_call_tool_retries_idempotent_reads_once_on_timeout_not_mutations(monkeypatch):
+    tokens = DummyTokens()
+    client = ColabUpstreamClient(tokens, endpoint="https://example.invalid/mcp")
+    client._session_id = "sid-1"
+    attempts = 0
+
+    def flaky_rpc(method, params=None, *, notify=False, timeout_s=660, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("The read operation timed out")
+        return {"result": {"content": [{"type": "text", "text": "ok"}]}}
+
+    monkeypatch.setattr(client, "rpc", flaky_rpc)
+    res = client.call_tool("get_runtime", {"name": "runtimes/r1"}, _retry_delay_s=0.0)
+    assert res["text"] == "ok"
+    assert attempts == 2
+
+    # Non-idempotent mutation must NOT auto-retry on TimeoutError.
+    attempts = 0
+    with pytest.raises(TimeoutError):
+        client.call_tool("create_runtime", {}, _retry_delay_s=0.0)
+    assert attempts == 1

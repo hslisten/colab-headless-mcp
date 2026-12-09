@@ -478,3 +478,76 @@ def test_jupyter_request_retries_on_transient_502(monkeypatch):
     assert status == 200
     assert body == b'{"ok":true}'
     assert attempts == 2
+
+
+def test_read_and_tail_recover_from_timeout_and_401_by_refreshing_proxy_conn(monkeypatch):
+    monkeypatch.setattr(jupyter.time, "sleep", lambda _s: None)
+
+    class RefreshingClient:
+        def __init__(self) -> None:
+            self.version = 1
+            self.forced = 0
+
+        def get_connection_info(
+            self, runtime_name: str, *, force_refresh: bool = False
+        ) -> dict[str, str]:
+            if force_refresh:
+                self.forced += 1
+                self.version += 1
+            return {"url": "https://jupyter.invalid", "token": f"tok_v{self.version}"}
+
+    class OkResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+            self.status = status
+            self._body = body
+            self.headers = headers or {}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> OkResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    client = RefreshingClient()
+    seen_tokens: list[str] = []
+
+    def timeout_then_ok(req, timeout=30):
+        seen_tokens.append(req.headers["X-colab-runtime-proxy-token"])
+        if len(seen_tokens) == 1:
+            raise TimeoutError("The read operation timed out")
+        return OkResp(200, b'{"status":"running"}')
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", timeout_then_ok)
+    raw = jupyter.read_remote_bytes(
+        client,  # type: ignore[arg-type]
+        "runtimes/r1",
+        "/tmp/colab-jobs/j1/meta.json",
+        _retry_delay_s=0.0,
+    )
+    assert raw == b'{"status":"running"}'
+    assert client.forced == 1
+    assert seen_tokens == ["tok_v1", "tok_v2"]
+
+    # 401 stale proxy JWT on tail_remote_file refreshes conn and succeeds.
+    tail_tokens: list[str] = []
+
+    def auth_fail_then_ok(req, timeout=30):
+        tail_tokens.append(req.headers["X-colab-runtime-proxy-token"])
+        if len(tail_tokens) == 1:
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+        return OkResp(206, b"tail-ok", {"Content-Range": "bytes 0-6/7"})
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", auth_fail_then_ok)
+    tail = jupyter.tail_remote_file(
+        client,  # type: ignore[arg-type]
+        "runtimes/r1",
+        "/tmp/colab-jobs/j1/output.log",
+        tail_bytes=64,
+        _retry_delay_s=0.0,
+    )
+    assert tail["text"] == "tail-ok"
+    assert client.forced == 2
+    assert tail_tokens == ["tok_v2", "tok_v3"]
