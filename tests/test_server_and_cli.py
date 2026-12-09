@@ -164,7 +164,6 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
         "colab_exec",
         "colab_job",
         "colab_inspect",
-        "colab_run_script",
         "colab_upload",
         "colab_download",
         "colab_bootstrap_drive",
@@ -177,7 +176,11 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
     assert "gpu_l4_highmem" not in ensure_desc
     for spec_name in SPECS:
         assert spec_name in ensure_desc
-    assert "max_continuations" in tools["colab_run_script"]["inputSchema"]["properties"]
+    assert "path" in tools["colab_exec"]["inputSchema"]["properties"]
+    assert "command" in tools["colab_exec"]["inputSchema"]["properties"]
+    assert "wait_timeout_seconds" in tools["colab_ensure_runtime"]["inputSchema"]["properties"]
+    assert "keepalive_minutes" in tools["colab_ensure_runtime"]["inputSchema"]["properties"]
+    assert "auto_refresh_minutes" in tools["colab_bootstrap_drive"]["inputSchema"]["properties"]
 
     by_id = {r["id"]: r for r in responses if r.get("id") is not None}
     assert by_id[4]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
@@ -210,11 +213,18 @@ def test_run_script_cleans_up_temp_file_and_redacts_secret_errors(tmp_path: Path
     script = tmp_path / "demo.py"
     script.write_text("print('hi')\n", encoding="utf-8")
 
-    res = service.handle_run_script({"path": str(script), "args": ["--flag"], "spec": "cpu"})
+    res = service.handle_exec({"path": str(script), "args": ["--flag"], "spec": "cpu"})
     assert res["ok"] is True
     exec_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
     assert "os.unlink(_path)" in exec_code
     assert "'--flag'" in exec_code
+
+    # Shell command mode on colab_exec also wraps cleanly.
+    cmd_res = service.handle_exec({"command": "echo hi && ls", "workdir": "/tmp", "spec": "cpu"})
+    assert cmd_res["ok"] is True
+    cmd_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
+    assert "echo hi && ls" in cmd_code
+    assert "'/tmp'" in cmd_code
 
     # Verify secret redaction when remote drive/secret injection errors out.
     monkeypatch.setenv("COLAB_MCP_ALLOWED_ENV", "MY_TOKEN")
@@ -646,3 +656,123 @@ def test_per_slot_lock_prevents_duplicate_vm_creation_on_concurrent_ensure(tmp_p
     assert results[0]["runtime"] == results[1]["runtime"]
     assert sum(1 for name, _ in client.calls if name == "create_runtime") == 1
     assert sorted(r["reused_runtime"] for r in results) == [False, True]
+    service.close()
+
+
+def test_ensure_runtime_wait_poll_and_keepalive_and_all_slots_job_list(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("colab_headless_mcp.tools.time.sleep", lambda _s: None)
+    service, client = _make_service(tmp_path)
+    orig_call = client.call_tool
+    create_tries = 0
+
+    def flaky_capacity(name: str, arguments=None, *, timeout_s=660):
+        nonlocal create_tries
+        if name == "create_runtime":
+            create_tries += 1
+            if create_tries <= 2:
+                return {
+                    "text": "RESOURCE_EXHAUSTED: no capacity",
+                    "structured": None,
+                    "is_error": True,
+                }
+        return orig_call(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = flaky_capacity  # type: ignore[method-assign]
+    ensured = service.handle_ensure_runtime(
+        {
+            "slot": "gpu",
+            "spec": "gpu_h100,gpu_a100_highmem",
+            "wait_timeout_seconds": 30,
+            "retry_interval_seconds": 1,
+            "keepalive_minutes": 30,
+            "auto_delete_on_expire": True,
+        }
+    )
+    assert ensured["ok"] is True
+    assert ensured["spec"] == "gpu_h100"
+    assert ensured["wait_attempts"] == 2
+    assert ensured["keepalive"]["enabled"] is True
+    assert ensured["keepalive"]["auto_delete_on_expire"] is True
+
+    # Status surfaces active keepalive diagnostics on managed slot.
+    client.active_runtimes_payload = {"runtimes": [{"name": ensured["runtime"]}]}
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    st = service.handle_status({})
+    assert st["managed_state"]["slots"]["gpu"]["keepalive"]["auto_delete_on_expire"] is True
+
+    # Aggregate job list across all slots.
+    monkeypatch.setattr(
+        jobs,
+        "list_jobs",
+        lambda _c, rt: {"ok": True, "jobs": [{"job_id": "j1", "status": "running"}]},
+    )
+    all_jobs = service.handle_job({"action": "list", "all_slots": True})
+    assert all_jobs["all_slots"] is True
+    assert all_jobs["slots"]["gpu"]["jobs"][0]["job_id"] == "j1"
+
+    # Deleting runtime cleanly cancels keepalive.
+    service.handle_delete({"slot": "gpu"})
+    assert service.lifecycle.describe_slot("gpu") == {}
+    service.close()
+
+
+def test_upload_packed_tarball_and_drive_auto_refresh(tmp_path: Path, monkeypatch):
+    from colab_headless_mcp import drive
+
+    service, client = _make_service(tmp_path)
+    service.handle_ensure_runtime({"slot": "w1", "spec": "cpu"})
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+
+    src_dir = tmp_path / "code"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    uploaded_tar: list[str] = []
+    monkeypatch.setattr(
+        jupyter,
+        "upload_file",
+        lambda _c, _rt, lp, rp: (
+            uploaded_tar.append(rp)
+            or {"ok": True, "remote_path": rp, "bytes": Path(lp).stat().st_size}
+        ),
+    )
+    packed = service.handle_upload(
+        {"slot": "w1", "local_path": str(src_dir), "remote_path": "/tmp/app", "pack": True}
+    )
+    assert packed["ok"] is True
+    assert packed["via"] == "tar.gz"
+    assert packed["files"] == 1
+    assert len(uploaded_tar) == 1
+    assert any(
+        "tarfile.open" in args["code"] for name, args in client.calls if name == "execute_code"
+    )
+
+    monkeypatch.setattr(
+        drive,
+        "mint_ephemeral_rclone_token",
+        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
+            remote=remote,
+            sanitized_token='{"access_token":"tok"}',
+            scope="drive",
+            raw_access_token="tok",
+            expiry="2026-12-09T18:00:00Z",
+            ttl_seconds=3600,
+            refreshed=True,
+        ),
+    )
+    drv = service.handle_bootstrap_drive(
+        {"slot": "w1", "remote": "gdrive", "verify_quota": False, "auto_refresh_minutes": 45}
+    )
+    assert drv["auto_refresh"]["enabled"] is True
+    assert service.lifecycle.describe_slot("w1")["drive_auto_refresh"]["every_minutes"] == 45
+    service.close()

@@ -2,6 +2,19 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.4.0] - 2026-12-09
+
+### Added
+- **Live non-blocking hardware telemetry (`colab_job`)**: the detached `runner.py` supervisor now embeds live host telemetry (`cpu_load_1m`, `ram_used_gb`/`ram_total_gb`/`ram_pct`, `tmp_free_gb`/`tmp_total_gb`, and `nvidia-smi` GPU utilization/VRAM/temperature when present) into `meta.json` on launch and every 15 s heartbeat, returned automatically by `colab_job(action="status")` and `colab_job(action="list")` without touching the main Jupyter kernel.
+- **Native shell command mode, `post_command` hooks & `delete_runtime_on_exit` (`colab_exec`, `colab_job`)**: run shell strings or argv lists directly via `command=` (plus local `.py` files via `path=`/`args=`) without Python `subprocess` boilerplate. `colab_job(action="start")` supports `post_command` (executed even on failure with `COLAB_JOB_ID`, `COLAB_JOB_EXIT_CODE`, `COLAB_JOB_DIR`, `COLAB_JOB_LOG` before marking terminal status) and `delete_runtime_on_exit=true` for zero-waste overnight runs.
+- **Multi-slot job aggregation (`colab_job(action="list", all_slots=true)`)**: inspect detached jobs across every active managed slot in a single call.
+- **Bounded capacity wait polling & idle keepalive (`colab_ensure_runtime`)**: support `wait_timeout_seconds` / `retry_interval_seconds` to keep polling a caller's minimum-spec priority list until capacity is allocated, and `keepalive_minutes` (with optional `auto_delete_on_expire=true` cost fuse) to prevent idle reclamation while skipping busy kernels.
+- **Background Drive token auto-refresh (`colab_bootstrap_drive(auto_refresh_minutes=...)`)**: automatically force-mints fresh ~60 m `access_token`s locally every 15–55 minutes and hot-writes `/dev/shm/.colab_rclone_ephemeral.conf` on Colab so multi-hour detached jobs never hit 401 expiry while keeping `refresh_token` strictly on localhost.
+- **Concurrent directory transfers & `.tar.gz` pack sync (`colab_upload`, `colab_download`)**: recursive Jupyter REST uploads/downloads now run with bounded concurrency (`concurrency=4`), and `colab_upload(pack=true)` packs filtered directories into a single `.tar.gz` with safe traversal-guarded extraction on Colab.
+
+### Changed
+- **Refactored modular architecture & leaner 11-tool surface**: extracted `schemas.py` and `lifecycle.py` from `tools.py`, folded `colab_run_script` into `colab_exec(path=..., args=...)` for full MCP/CLI symmetry, and added automatic background thread shutdown when `McpStdioServer` exits.
+
 ## [0.3.1] - 2026-12-09
 
 ### Added

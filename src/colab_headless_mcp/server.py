@@ -124,43 +124,49 @@ class McpStdioServer:
         self._stderr.write(f"{SERVER_NAME} {__version__} stdio MCP server ready\n")
         self._stderr.flush()
 
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix="colab-mcp",
-        ) as executor:
-            pending: list[concurrent.futures.Future[None]] = []
-            for raw_line in self._stdin:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32700, "message": f"Parse error: {exc.msg}"},
-                        }
-                    )
-                    continue
-                if not isinstance(parsed, dict):
-                    self._send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {
-                                "code": -32600,
-                                "message": "Invalid Request: expected object",
-                            },
-                        }
-                    )
-                    continue
-                if parsed.get("method") == "tools/call":
-                    pending = [f for f in pending if not f.done()]
-                    pending.append(executor.submit(self._dispatch_message, parsed))
-                else:
-                    self._dispatch_message(parsed)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._max_workers,
+                thread_name_prefix="colab-mcp",
+            ) as executor:
+                pending: list[concurrent.futures.Future[None]] = []
+                for raw_line in self._stdin:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        self._send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32700,
+                                    "message": f"Parse error: {exc.msg}",
+                                },
+                            }
+                        )
+                        continue
+                    if not isinstance(parsed, dict):
+                        self._send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "Invalid Request: expected object",
+                                },
+                            }
+                        )
+                        continue
+                    if parsed.get("method") == "tools/call":
+                        pending = [f for f in pending if not f.done()]
+                        pending.append(executor.submit(self._dispatch_message, parsed))
+                    else:
+                        self._dispatch_message(parsed)
 
-            for fut in pending:
-                fut.result()
+                for fut in pending:
+                    fut.result()
+        finally:
+            self._service.close()

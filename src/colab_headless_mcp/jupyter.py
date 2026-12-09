@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import fnmatch
 import http.client
 import json
@@ -10,6 +11,8 @@ import os
 import posixpath
 import re
 import secrets
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -223,6 +226,29 @@ def _should_exclude(rel_posix: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def _collect_directory_files(
+    src_root: Path,
+    exclude_patterns: tuple[str, ...],
+) -> tuple[list[tuple[Path, str]], int]:
+    """Collect `(resolved_path, rel_posix)` pairs under `src_root`, rejecting escaping symlinks."""
+    files: list[tuple[Path, str]] = []
+    skipped = 0
+    for item in sorted(src_root.rglob("*")):
+        if not item.is_file():
+            continue
+        rel_sub = item.relative_to(src_root).as_posix()
+        if exclude_patterns and _should_exclude(rel_sub, exclude_patterns):
+            skipped += 1
+            continue
+        resolved = item.resolve()
+        try:
+            resolved.relative_to(src_root)
+        except ValueError as exc:
+            raise ValueError(f"Refusing to upload symlink outside source root: {item}") from exc
+        files.append((resolved, rel_sub))
+    return files, skipped
+
+
 def upload_directory(
     client: ColabUpstreamClient,
     runtime_name: str,
@@ -231,32 +257,38 @@ def upload_directory(
     *,
     chunk_bytes: int = CHUNK_BYTES,
     exclude: Sequence[str] | None = None,
+    concurrency: int = 4,
 ) -> dict[str, Any]:
-    """Recursively upload a local directory tree to Colab via Jupyter Contents API."""
+    """Recursively upload a local directory tree to Colab via bounded concurrent Jupyter REST."""
     src_root = Path(local_path).expanduser().resolve()
     if not src_root.is_dir():
         raise FileNotFoundError(f"Local directory not found: {src_root}")
     rel_root = normalize_remote_path(remote_path)
     exclude_patterns = DEFAULT_UPLOAD_EXCLUDES if exclude is None else tuple(exclude)
+    file_items, files_skipped = _collect_directory_files(src_root, exclude_patterns)
     conn = client.get_connection_info(runtime_name)
+
+    # Pre-create all unique target directories sequentially to avoid concurrent mkdir races.
     _ensure_remote_dir(conn, rel_root)
     created_dirs: set[str] = {rel_root}
+    parent_dirs: set[str] = set()
+    for _, rel_sub in file_items:
+        parent = posixpath.dirname(f"{rel_root}/{rel_sub}")
+        if parent and parent != "." and parent not in created_dirs:
+            parent_dirs.add(parent)
+    for parent in sorted(parent_dirs):
+        _ensure_remote_dir(conn, parent)
+        cur = ""
+        for part in parent.split("/"):
+            if not part:
+                continue
+            cur = f"{cur}/{part}" if cur else part
+            created_dirs.add(cur)
 
-    files_uploaded = 0
-    files_skipped = 0
-    total_bytes = 0
-    for item in sorted(src_root.rglob("*")):
-        if not item.is_file():
-            continue
-        rel_sub = item.relative_to(src_root).as_posix()
-        if exclude_patterns and _should_exclude(rel_sub, exclude_patterns):
-            files_skipped += 1
-            continue
-        resolved = item.resolve()
-        try:
-            resolved.relative_to(src_root)
-        except ValueError as exc:
-            raise ValueError(f"Refusing to upload symlink outside source root: {item}") from exc
+    workers = max(1, min(8, int(concurrency)))
+
+    def _upload_one(pair: tuple[Path, str]) -> int:
+        resolved, rel_sub = pair
         res = _upload_file_with_conn(
             conn,
             resolved,
@@ -264,16 +296,82 @@ def upload_directory(
             chunk_bytes=chunk_bytes,
             created_dirs=created_dirs,
         )
-        files_uploaded += 1
-        total_bytes += int(res["bytes"])
+        return int(res["bytes"])
+
+    if workers <= 1 or len(file_items) <= 1:
+        total_bytes = sum(_upload_one(pair) for pair in file_items)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            total_bytes = sum(pool.map(_upload_one, file_items))
 
     return {
         "ok": True,
         "remote_path": f"/{rel_root}",
-        "files": files_uploaded,
+        "files": len(file_items),
         "skipped": files_skipped,
         "bytes": total_bytes,
+        "concurrency": workers,
     }
+
+
+def pack_directory_tar_gz(
+    local_path: str,
+    *,
+    exclude: Sequence[str] | None = None,
+) -> tuple[Path, int, int, int]:
+    """Pack a filtered local directory into a temporary `.tar.gz` archive.
+
+    Returns `(archive_path, files_count, skipped_count, raw_bytes)`. Caller must unlink
+    `archive_path` when done.
+    """
+    src_root = Path(local_path).expanduser().resolve()
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Local directory not found: {src_root}")
+    exclude_patterns = DEFAULT_UPLOAD_EXCLUDES if exclude is None else tuple(exclude)
+    file_items, files_skipped = _collect_directory_files(src_root, exclude_patterns)
+
+    fd, tmp_name = tempfile.mkstemp(prefix="colab-pack-", suffix=".tar.gz")
+    os.close(fd)
+    archive_path = Path(tmp_name)
+    raw_bytes = 0
+    try:
+        with tarfile.open(archive_path, "w:gz") as tf:
+            for resolved, rel_sub in file_items:
+                raw_bytes += resolved.stat().st_size
+                tf.add(resolved, arcname=rel_sub, recursive=False)
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+    return archive_path, len(file_items), files_skipped, raw_bytes
+
+
+def build_unpack_tar_code(remote_tar_path: str, remote_dest_dir: str) -> str:
+    """Generate safe Colab kernel code to unpack a `.tar.gz` archive with traversal guards."""
+    tar_rel = normalize_remote_path(remote_tar_path)
+    dest_rel = normalize_remote_path(remote_dest_dir)
+    tar_abs = f"/{tar_rel}"
+    dest_abs = f"/{dest_rel}"
+    return (
+        "import os, tarfile\n"
+        f"_tar = {tar_abs!r}\n"
+        f"_dest = os.path.realpath({dest_abs!r})\n"
+        "os.makedirs(_dest, exist_ok=True)\n"
+        "try:\n"
+        "    with tarfile.open(_tar, 'r:gz') as _tf:\n"
+        "        for _m in _tf.getmembers():\n"
+        "            if _m.issym() or _m.islnk() or _m.isdev():\n"
+        "                raise ValueError(f'Unsafe tar member type: {_m.name}')\n"
+        "            _target = os.path.realpath(os.path.join(_dest, _m.name))\n"
+        "            if _target != _dest and not _target.startswith(_dest + os.sep):\n"
+        "                raise ValueError(f'Tar path traversal blocked: {_m.name}')\n"
+        "        _tf.extractall(_dest)\n"
+        "finally:\n"
+        "    try:\n"
+        "        os.unlink(_tar)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('UNPACK_OK')\n"
+    )
 
 
 def _download_file_with_conn(
@@ -389,19 +487,18 @@ def download_directory(
     local_path: str,
     *,
     chunk_bytes: int = DOWNLOAD_CHUNK_BYTES,
+    concurrency: int = 4,
 ) -> dict[str, Any]:
-    """Recursively download a remote Colab directory via Jupyter Contents + Files APIs."""
+    """Recursively download a remote Colab directory via bounded concurrent Jupyter REST."""
     rel_root = normalize_remote_path(remote_path)
     dest_root = Path(local_path).expanduser().resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     conn = client.get_connection_info(runtime_name)
     token = conn["token"]
 
-    files_downloaded = 0
-    total_bytes = 0
+    pending_files: list[tuple[str, Path]] = []
 
     def _walk(cur_rel: str, cur_dest: Path) -> None:
-        nonlocal files_downloaded, total_bytes
         status, body = _jupyter_request(
             f"{conn['url']}/api/contents/{_encode_rel_path(cur_rel)}?content=1",
             token,
@@ -423,17 +520,29 @@ def download_directory(
             if entry.get("type") == "directory":
                 _walk(child_rel, child_dest)
             else:
-                res = _download_file_with_conn(conn, child_rel, child_dest, chunk_bytes=chunk_bytes)
-                files_downloaded += 1
-                total_bytes += int(res["bytes"])
+                pending_files.append((child_rel, child_dest))
 
     _walk(rel_root, dest_root)
+    workers = max(1, min(8, int(concurrency)))
+
+    def _dl_one(pair: tuple[str, Path]) -> int:
+        child_rel, child_dest = pair
+        res = _download_file_with_conn(conn, child_rel, child_dest, chunk_bytes=chunk_bytes)
+        return int(res["bytes"])
+
+    if workers <= 1 or len(pending_files) <= 1:
+        total_bytes = sum(_dl_one(pair) for pair in pending_files)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            total_bytes = sum(pool.map(_dl_one, pending_files))
+
     return {
         "ok": True,
         "remote_path": f"/{rel_root}",
         "local_path": str(dest_root),
-        "files": files_downloaded,
+        "files": len(pending_files),
         "bytes": total_bytes,
+        "concurrency": workers,
     }
 
 

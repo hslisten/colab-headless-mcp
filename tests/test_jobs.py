@@ -172,3 +172,51 @@ def test_annotate_job_meta_flags_stale_heartbeat_as_stalled():
     assert stalled["status"] == "stalled"
     assert stalled["heartbeat_age_s"] == 120.0
     assert "OOM" in stalled["stale_warning"]
+
+    post_running = jobs.annotate_job_meta(
+        {
+            "job_id": "uploading",
+            "status": "running_post",
+            "started_at": now - 50.0,
+            "heartbeat_at": now - 5.0,
+        },
+        now=now,
+    )
+    assert post_running["status"] == "running_post"
+    assert post_running["elapsed_s"] == 50.0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
+def test_job_shell_command_telemetry_and_post_command_even_on_failure(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
+    marker = tmp_path / "post_ran.txt"
+    start_code = jobs.build_job_start_code(
+        "shell-hook",
+        command="echo main-step && exit 3",
+        post_command=f'echo "post_rc=$COLAB_JOB_EXIT_CODE id=$COLAB_JOB_ID" > "{marker}"',
+    )
+    ast.parse(start_code)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", start_code],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    initial = json.loads(proc.stdout.strip())
+    assert initial["mode"] == "shell"
+    assert isinstance(initial.get("telemetry"), dict)
+    assert initial["telemetry"]["tmp_free_gb"] > 0
+
+    meta_file = Path(initial["meta_path"])
+    deadline = time.time() + 10.0
+    meta = initial
+    while meta.get("status") in ("running", "running_post") and time.time() < deadline:
+        time.sleep(0.05)
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    assert meta["status"] == "failed"
+    assert meta["exit_code"] == 3
+    assert meta["post_exit_code"] == 0
+    assert marker.read_text(encoding="utf-8").strip() == "post_rc=3 id=shell-hook"

@@ -7,11 +7,11 @@
 - **Headless & browserless**: runs natively on Linux servers, SSH hosts, containers, and local terminals without a Chrome extension or open notebook tab.
 - **Zero external runtime dependencies**: 100% pure Python 3.10+ standard library.
 - **Universal concurrent stdio MCP server**: static `tools/list` (works with every MCP client without `notifications/tools/list_changed`) with thread-pooled `tools/call` dispatch and lock-protected stdout so multi-slot operations and non-blocking inspections run concurrently.
-- **Multi-slot parallel orchestration & smart GPU fallback**: provision and reuse named GPU/TPU/CPU slots concurrently (`slot="train"`, `slot="etl"`) with `gpu_best` / comma-separated fallback lists (`gpu_h100,gpu_a100_highmem,gpu_l4`) that automatically step down on capacity/precondition rejections.
-- **Resilient long-running execution (`colab_exec` + `colab_job`)**: `colab_exec` uses 240 s stream windows with automatic `executionId` continuation across proxy drops (`IncompleteRead`, `502`/`504`); `colab_job` launches detached background subprocesses with live unbuffered logs, supervisor heartbeat OOM/stall detection, incremental byte-`offset` log streaming, and non-blocking REST inspection so the main Jupyter kernel stays idle and responsive.
+- **Multi-slot parallel orchestration, capacity polling & bounded keepalive**: provision and reuse named GPU/TPU/CPU slots concurrently (`slot="train"`, `slot="etl"`) with minimum-spec priority lists (`gpu_h100,gpu_a100_highmem,gpu_a100`), optional `wait_timeout_seconds` capacity polling, and bounded `keepalive_minutes` (with optional `auto_delete_on_expire` cost fuse).
+- **Resilient execution (`colab_exec` + `colab_job`) with live GPU/RAM/disk telemetry**: `colab_exec` runs inline Python, local `.py` files (`path` + `args`), or shell `command`s with 240 s auto-continuing stream windows; `colab_job` launches detached Python or shell subprocesses with live unbuffered logs, non-blocking GPU/RAM/`/tmp` telemetry on every heartbeat, `post_command` artifact hooks, optional `delete_runtime_on_exit`, and `all_slots=true` job aggregation.
 - **Non-blocking runtime introspection & kernel rescue (`colab_inspect`)**: check kernel `idle`/`busy` state, list remote directories, stream/tail logs via HTTP `Range`, or `interrupt` / `restart` a stuck kernel strictly via Jupyter REST APIs — without destroying the VM or losing `/tmp` data.
-- **Direct Jupyter file & directory transfer**: 4 MiB chunked binary uploads and streaming atomic downloads with automatic 502/503/504 retries and optional `recursive=true` directory transfer (automatically skipping `.git`, `__pycache__`, `.venv`, and `node_modules` by default).
-- **Optional hot-refreshable RAM-only Google Drive staging**: `colab_bootstrap_drive` (optional, requires local `rclone`) mints **only** a short-lived (~1 h) OAuth `access_token` and writes a mode-`0600` config strictly inside Linux RAM tmpfs (`/dev/shm`), letting long-running `colab_job` subprocesses pick up refreshed tokens live without restarting or writing credentials to disk. All other 11 tools work with zero external binaries.
+- **Fast concurrent file & directory transfer**: 4 MiB chunked binary uploads and streaming atomic downloads with bounded concurrent directory transfers (`concurrency=4`), automatic retries, and optional `pack=true` `.tar.gz` single-shot repo sync.
+- **Optional auto-refreshing RAM-only Google Drive staging**: `colab_bootstrap_drive` (optional, requires local `rclone`) force-mints **only** a fresh short-lived (~1 h) OAuth `access_token` into Linux RAM tmpfs (`/dev/shm`, `0600`), with optional `auto_refresh_minutes` (e.g. `45`) so multi-hour detached jobs stay authenticated automatically without ever sending a `refresh_token` off localhost. All other 10 tools work with zero external binaries.
 - **Allowlist-only secret injection & JWT redaction**: `colab_inject_secret` forwards only operator-allowlisted `0600` secret files or environment variables into Colab kernel RAM, and `colab_status` / `colab_list` / error handlers automatically redact proxy JWTs, OAuth tokens, and injected secrets.
 
 ---
@@ -94,7 +94,7 @@ colab-headless-mcp auth --set-project <YOUR_GCP_PROJECT_ID>
 
 ### Optional: Google Drive Staging (`rclone`)
 
-`rclone` is **optional** and **not required** for core usage. Eleven of the twelve tools — including GPU/TPU/CPU provisioning, `colab_exec`, `colab_job`, `colab_inspect`, direct `colab_upload` / `colab_download`, and `colab_inject_secret` — work out of the box with zero external binaries.
+`rclone` is **optional** and **not required** for core usage. Ten of the eleven tools — including GPU/TPU/CPU provisioning, `colab_exec`, `colab_job`, `colab_inspect`, direct `colab_upload` / `colab_download`, and `colab_inject_secret` — work out of the box with zero external binaries.
 
 Only `colab_bootstrap_drive` uses a locally installed [`rclone`](https://rclone.org/) binary with a configured Google Drive remote (for example, created via `rclone config` as `gdrive`) so it can refresh and forward **only** a short-lived (~1 h) `access_token` into Colab RAM tmpfs (`/dev/shm`) for high-throughput Drive ↔ Colab NVMe staging. If you transfer data directly from your local machine, use `colab_upload` / `colab_download` instead and skip `rclone` completely.
 
@@ -156,18 +156,17 @@ Or zero-install with `uvx`:
 
 | Tool | Description |
 |---|---|
-| `colab_status` | Query Colab subscription tier, eligible GPU/TPU/CPU specs, sanitized active runtimes (JWTs redacted), and slot uptime/kernel state |
-| `colab_ensure_runtime` | Provision or reuse a named hardware `slot` with smart fallback aliases (`auto`, `gpu_best`, `tpu_best`, `cpu_best`) or comma-separated priority lists (`gpu_h100,gpu_a100_highmem,gpu_l4`) |
-| `colab_exec` | Run Python code in a persistent kernel session with 240 s stream windows and automatic `executionId` continuation across transient proxy drops |
-| `colab_job` | Launch and manage detached background Python jobs (`start`, `status` with OOM heartbeat detection, `logs` with `offset` streaming, `list`, `kill`) under `/tmp/colab-jobs/<job_id>/` without blocking the main kernel |
+| `colab_status` | Query Colab subscription tier, eligible GPU/TPU/CPU specs, sanitized active runtimes (JWTs redacted), and slot uptime, kernel state, keepalive, and Drive auto-refresh diagnostics |
+| `colab_ensure_runtime` | Provision or reuse a named hardware `slot` with smart fallback aliases (`auto`, `gpu_best`, `tpu_best`, `cpu_best`), minimum-spec priority lists, `wait_timeout_seconds` capacity polling, and bounded `keepalive_minutes` (`auto_delete_on_expire`) |
+| `colab_exec` | Run inline Python (`code`), a local `.py` file (`path` + `args`), or a shell/argv `command` in a persistent kernel session with 240 s auto-continuing stream windows |
+| `colab_job` | Launch and manage detached background Python or shell jobs (`start` with `post_command` & `delete_runtime_on_exit`, `status` with live GPU/RAM/disk telemetry, `logs` with `offset` streaming, `list` with `all_slots=true`, `kill`) under `/tmp/colab-jobs/<job_id>/` |
 | `colab_inspect` | Non-blocking Jupyter REST inspection & kernel control (`kernel` idle/busy state, `ls` directory listing, HTTP `Range` `tail`/`offset` logs, `interrupt` stuck kernel, `restart` kernel without losing `/tmp`) |
-| `colab_run_script` | Execute a local `.py` file as `__main__` on Colab and remove the temp file on exit |
-| `colab_upload` | Upload local files (or directories with `recursive=true` and default `.git`/`__pycache__`/`.venv` excludes) directly to Colab via 4 MiB Jupyter chunks with retry |
-| `colab_download` | Stream-download files (or directories with `recursive=true`) from Colab atomically via staging `.part` files with retry |
-| `colab_bootstrap_drive` | *(Optional; requires local `rclone`)* Install SHA256-verified `rclone` on Colab and hot-refresh a guaranteed-fresh (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) with `min_ttl_seconds`, `force_refresh`, `verify_quota=false`, and `token_expiry` / `ttl_seconds` reporting |
+| `colab_upload` | Upload local files or directories (`recursive=true` with bounded concurrency, or `pack=true` single-shot `.tar.gz` sync with traversal guards and default `.git`/`__pycache__`/`.venv` excludes) |
+| `colab_download` | Stream-download files or directories (`recursive=true` with bounded concurrency) from Colab atomically via staging `.part` files with retry |
+| `colab_bootstrap_drive` | *(Optional; requires local `rclone`)* Install SHA256-verified `rclone` on Colab and hot-refresh a guaranteed-fresh (~1 h) Drive `access_token` in RAM-only `/dev/shm` (`0600`) with `min_ttl_seconds`, `force_refresh`, `verify_quota=false`, and optional `auto_refresh_minutes` |
 | `colab_inject_secret` | Inject an operator-allowlisted secret into Colab kernel RAM without exposing values in prompts or logs |
-| `colab_list` | List sanitized active Colab runtimes alongside local slots (`uptime_minutes`, `stale`, `kernel_state`, optional `prune_stale=true`) |
-| `colab_delete` | Destroy a runtime immediately to stop compute-unit billing |
+| `colab_list` | List sanitized active Colab runtimes alongside local slots (`uptime_minutes`, `stale`, `kernel_state`, keepalive/refresh state, optional `prune_stale=true`) |
+| `colab_delete` | Destroy a runtime immediately to stop compute-unit billing and cancel active background watchers |
 
 ---
 
@@ -177,18 +176,16 @@ Every MCP tool is also available directly from the command line:
 
 ```bash
 colab-headless-mcp status
-colab-headless-mcp ensure --slot gpu --spec gpu_best
-colab-headless-mcp bootstrap-drive --slot gpu --remote gdrive
-colab-headless-mcp exec --slot gpu --code "import torch; print(torch.cuda.get_device_name(0))"
-colab-headless-mcp job start --slot gpu --file ./train.py -- --epochs 10
+colab-headless-mcp ensure --slot gpu --spec gpu_h100,gpu_a100_highmem --wait-timeout 300 --keepalive 120 --auto-delete-on-expire
+colab-headless-mcp bootstrap-drive --slot gpu --remote gdrive --auto-refresh 45
+colab-headless-mcp exec --slot gpu --command "nvidia-smi"
+colab-headless-mcp job start --slot gpu --command "torchrun train.py" --post-command 'rclone copy "$COLAB_JOB_LOG" gdrive:runs/' --delete-runtime-on-exit
 colab-headless-mcp job status --slot gpu --job-id <JOB_ID>
-colab-headless-mcp job logs --slot gpu --job-id <JOB_ID> --offset 0 --tail-bytes 16384
+colab-headless-mcp job list --all-slots
+colab-headless-mcp upload --slot gpu --local ./src --remote /tmp/src --pack
+colab-headless-mcp download --slot gpu --remote /tmp/artifacts --local ./artifacts --recursive --concurrency 4
 colab-headless-mcp inspect kernel --slot gpu
 colab-headless-mcp inspect interrupt --slot gpu
-colab-headless-mcp inspect ls --slot gpu --remote /tmp/colab-jobs
-colab-headless-mcp inspect tail --slot gpu --remote /tmp/colab-jobs/<JOB_ID>/output.log
-colab-headless-mcp upload --slot gpu --local ./src --remote src --recursive
-colab-headless-mcp download --slot gpu --remote /tmp/artifacts --local ./artifacts --recursive
 colab-headless-mcp list --prune-stale
 colab-headless-mcp delete --slot gpu
 ```

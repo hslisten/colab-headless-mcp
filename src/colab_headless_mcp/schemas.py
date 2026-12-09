@@ -1,0 +1,520 @@
+"""MCP tool schema definitions and registry builder for `ColabService`."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from colab_headless_mcp import jupyter
+from colab_headless_mcp.config import MAX_CONTINUATIONS_LIMIT, valid_specs_summary
+from colab_headless_mcp.lifecycle import (
+    MAX_DRIVE_AUTO_REFRESH_MINUTES,
+    MAX_KEEPALIVE_MINUTES,
+    MIN_DRIVE_AUTO_REFRESH_MINUTES,
+)
+
+if TYPE_CHECKING:
+    from colab_headless_mcp.tools import ColabService
+
+MAX_WAIT_TIMEOUT_S = 600
+
+
+def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
+    """Build the complete MCP tool metadata + bound handler dispatch map."""
+    specs_text = valid_specs_summary()
+    return {
+        "colab_status": {
+            "title": "Check Colab subscription, eligible hardware specs, and active runtimes",
+            "description": (
+                "Query Google Colab subscription tier, eligible hardware accelerators "
+                "(GPU/TPU/CPU), sanitized active runtimes (proxy JWTs redacted), and local "
+                "slot uptime, kernel state, active keepalive, and Drive auto-refresh diagnostics."
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "handler": service.handle_status,
+        },
+        "colab_ensure_runtime": {
+            "title": "Create, reuse, wait-poll, or set keepalive on a Colab runtime",
+            "description": (
+                "Provision or reuse an active Colab runtime and persistent Python kernel "
+                "session. Supports smart fallback aliases (auto, gpu_best, tpu_best, cpu_best) "
+                "or comma-separated minimum-spec priority lists (e.g. "
+                "'gpu_h100,gpu_a100_highmem,gpu_a100'). Set wait_timeout_seconds to poll until "
+                "an acceptable spec becomes available, and keepalive_minutes (with optional "
+                "auto_delete_on_expire) to prevent idle reclamation for a bounded duration. "
+                f"Valid specs: {specs_text}."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "string",
+                        "description": (
+                            "Hardware spec, alias (auto/gpu_best/tpu_best/cpu_best), or "
+                            "comma-separated fallback priority list (default: auto)"
+                        ),
+                    },
+                    "slot": {
+                        "type": "string",
+                        "description": "Named slot for parallel multi-runtime orchestration",
+                    },
+                    "new_session": {
+                        "type": "boolean",
+                        "description": "Start a fresh Python kernel session on the runtime",
+                    },
+                    "wait_timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_WAIT_TIMEOUT_S,
+                        "description": (
+                            "Max seconds to poll when no candidate spec has capacity "
+                            f"(0..{MAX_WAIT_TIMEOUT_S}, default: 0)"
+                        ),
+                    },
+                    "retry_interval_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": (
+                            "Seconds between capacity poll retries when wait_timeout_seconds > 0 "
+                            "(default: 20)"
+                        ),
+                    },
+                    "keepalive_minutes": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_KEEPALIVE_MINUTES,
+                        "description": (
+                            "Optional bounded idle-keepalive duration in minutes "
+                            f"(1..{MAX_KEEPALIVE_MINUTES}; 0 disables active keepalive)"
+                        ),
+                    },
+                    "auto_delete_on_expire": {
+                        "type": "boolean",
+                        "description": (
+                            "Automatically delete the runtime when keepalive_minutes expires "
+                            "to cap compute-unit spend (default: false)"
+                        ),
+                    },
+                },
+            },
+            "handler": service.handle_ensure_runtime,
+        },
+        "colab_exec": {
+            "title": "Execute Python code, a local script, or a shell command on Colab",
+            "description": (
+                "Execute inline Python (`code`), a local `.py` file (`path` + `args`), or a "
+                "shell/argv command (`command`) inside a persistent Colab session. Uses 240 s "
+                "stream windows with automatic executionId continuation across transient proxy "
+                "drops. For long jobs (>10 min), prefer colab_job so the kernel stays responsive."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Inline Python source code to execute",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Local .py script path to run as __main__ on Colab",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "CLI arguments for sys.argv when using 'path'",
+                    },
+                    "command": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
+                        ],
+                        "description": "Shell command string or argv list to execute on Colab",
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Optional remote working directory (for 'command')",
+                    },
+                    "spec": {
+                        "type": "string",
+                        "description": f"Hardware spec if creating a runtime ({specs_text})",
+                    },
+                    "slot": {
+                        "type": "string",
+                        "description": "Optional named machine slot",
+                    },
+                    "keep": {
+                        "type": "boolean",
+                        "description": "Keep runtime alive after execution (default: true)",
+                    },
+                    "max_continuations": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_CONTINUATIONS_LIMIT,
+                        "description": "Max 4-minute continuation windows (default: 6)",
+                    },
+                },
+            },
+            "handler": service.handle_exec,
+        },
+        "colab_job": {
+            "title": "Run and monitor detached background jobs with live telemetry on Colab",
+            "description": (
+                "Manage detached background Python or shell jobs under /tmp/colab-jobs/<job_id>/ "
+                "without blocking the main Jupyter kernel or risking HTTP proxy drops. "
+                "Actions: 'start' (launch inline `code`, local `.py` `path`, or shell `command`, "
+                "with optional `post_command` artifact hook and `delete_runtime_on_exit`), "
+                "'status' (non-blocking meta.json + live GPU/RAM/disk telemetry + log tail), "
+                "'logs' (non-blocking Range tail or incremental `offset` stream), "
+                "'list' (one slot or `all_slots=true`), 'kill' (terminate process group)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "status", "logs", "list", "kill"],
+                        "description": "Job lifecycle action",
+                    },
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job identifier (auto-generated on start if omitted)",
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "Inline Python source code (for action='start')",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Local .py script path (for action='start')",
+                    },
+                    "command": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
+                        ],
+                        "description": "Shell command string or argv list (for action='start')",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "CLI arguments for sys.argv (for Python code/path start)",
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Remote working directory (for action='start')",
+                    },
+                    "post_command": {
+                        "type": "string",
+                        "description": (
+                            "Optional shell command run after main process exits (even on "
+                            "failure) before terminal status; receives COLAB_JOB_ID, "
+                            "COLAB_JOB_EXIT_CODE, COLAB_JOB_DIR, COLAB_JOB_LOG"
+                        ),
+                    },
+                    "delete_runtime_on_exit": {
+                        "type": "boolean",
+                        "description": (
+                            "Automatically delete the Colab runtime once the job (and optional "
+                            "post_command) reaches a terminal state (default: false)"
+                        ),
+                    },
+                    "all_slots": {
+                        "type": "boolean",
+                        "description": (
+                            "Aggregate detached jobs across every active managed slot "
+                            "(for action='list', default: false)"
+                        ),
+                    },
+                    "tail_bytes": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": jupyter.MAX_TAIL_BYTES,
+                        "description": "Trailing or chunk log bytes to return on status/logs",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Byte offset for incremental forward reading on action='logs' "
+                            "(pass previous next_offset to stream new output)"
+                        ),
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Send SIGKILL instead of SIGTERM (for action='kill')",
+                    },
+                    "spec": {
+                        "type": "string",
+                        "description": "Hardware spec if creating a runtime on start",
+                    },
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                    "runtime": {"type": "string", "description": "Optional runtime name"},
+                },
+                "required": ["action"],
+            },
+            "handler": service.handle_job,
+        },
+        "colab_inspect": {
+            "title": "Non-blocking inspection and kernel control on Colab",
+            "description": (
+                "Inspect or rescue a running Colab runtime strictly via Jupyter REST APIs "
+                "without blocking on Python kernel execution (works even when the kernel is "
+                "busy). Actions: 'kernel' (idle/busy state), 'ls' (list remote directory), "
+                "'tail' (HTTP Range read from end or from byte 'offset'), 'interrupt' "
+                "(send KeyboardInterrupt to a busy kernel), 'restart' (restart kernel "
+                "without destroying the VM or /tmp)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["kernel", "ls", "tail", "interrupt", "restart"],
+                        "description": "Inspection or kernel control action (default: kernel)",
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "description": "Remote file or directory path (for ls/tail)",
+                    },
+                    "tail_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": jupyter.MAX_TAIL_BYTES,
+                        "description": "Max bytes to read for action='tail' (default: 8192)",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Optional byte offset for forward incremental reading on "
+                            "action='tail'"
+                        ),
+                    },
+                    "kernel_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional Jupyter kernel ID for action='interrupt' or 'restart'"
+                        ),
+                    },
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                    "runtime": {"type": "string", "description": "Optional runtime name"},
+                },
+            },
+            "handler": service.handle_inspect,
+        },
+        "colab_upload": {
+            "title": "Upload a local file or directory to Colab",
+            "description": (
+                "Upload binary/archive files (or directories with recursive=true) directly to "
+                "Colab via Jupyter connectionInfo (4 MiB chunked transfer, bounded concurrent "
+                "directory uploads). Optionally set pack=true on directory uploads for single-shot "
+                "`.tar.gz` compression and remote extraction."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "local_path": {
+                        "type": "string",
+                        "description": "Local source file or directory path",
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "description": "Remote destination (relative paths anchor at /content)",
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Upload a local directory recursively (default: false)",
+                    },
+                    "pack": {
+                        "type": "boolean",
+                        "description": (
+                            "Pack directory into a single `.tar.gz` archive and extract on Colab "
+                            "(faster for many small files; requires idle kernel, default: false)"
+                        ),
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8,
+                        "description": (
+                            "Parallel file uploads for recursive REST transfers (default: 4)"
+                        ),
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional glob/name patterns to skip on recursive upload "
+                            "(defaults to .git, __pycache__, .venv, node_modules, *.pyc; "
+                            "pass [] to disable)"
+                        ),
+                    },
+                    "runtime": {"type": "string", "description": "Optional runtime name"},
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                },
+                "required": ["local_path", "remote_path"],
+            },
+            "handler": service.handle_upload,
+        },
+        "colab_download": {
+            "title": "Download a file or directory from Colab to local disk",
+            "description": (
+                "Stream-download files (or directories with recursive=true) from Colab via "
+                "Jupyter connectionInfo with atomic staging and bounded concurrency "
+                "(non-blocking)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "remote_path": {
+                        "type": "string",
+                        "description": "Remote source path (relative paths anchor at /content)",
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "description": "Local destination file or directory path",
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Download a remote directory recursively (default: false)",
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8,
+                        "description": (
+                            "Parallel file downloads for recursive REST transfers (default: 4)"
+                        ),
+                    },
+                    "runtime": {"type": "string", "description": "Optional runtime name"},
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                },
+                "required": ["remote_path", "local_path"],
+            },
+            "handler": service.handle_download,
+        },
+        "colab_bootstrap_drive": {
+            "title": "Install SHA256-verified rclone on Colab with ephemeral Drive access",
+            "description": (
+                "Install rclone inside the Colab runtime and write ONLY a short-lived (~1h) "
+                "OAuth access_token minted from local rclone into RAM-only /dev/shm (0600). "
+                "Automatically force-mints a fresh ~60m token when remaining TTL is below "
+                "min_ttl_seconds (default: 2400s). Set auto_refresh_minutes (e.g. 45) to keep "
+                "multi-hour detached jobs authenticated automatically. No refresh_token ever "
+                "leaves localhost."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "remote": {
+                        "type": "string",
+                        "description": "Local rclone remote name (default: gdrive)",
+                    },
+                    "min_ttl_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Minimum remaining token lifetime in seconds before forcing a "
+                            "fresh OAuth mint locally (default: 2400)"
+                        ),
+                    },
+                    "force_refresh": {
+                        "type": "boolean",
+                        "description": (
+                            "Always mint a fresh ~60m access_token locally even if the cached "
+                            "token is still valid (default: false)"
+                        ),
+                    },
+                    "verify_quota": {
+                        "type": "boolean",
+                        "description": (
+                            "Run remote `rclone about` on Colab to verify Drive quota "
+                            "(default: true; set false for fast ~2s mid-job hot-refresh)"
+                        ),
+                    },
+                    "auto_refresh_minutes": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_DRIVE_AUTO_REFRESH_MINUTES,
+                        "description": (
+                            "Optional background auto-refresh cadence in minutes "
+                            f"({MIN_DRIVE_AUTO_REFRESH_MINUTES}..{MAX_DRIVE_AUTO_REFRESH_MINUTES}"
+                            ", or 0 to disable) for multi-hour detached jobs"
+                        ),
+                    },
+                    "spec": {
+                        "type": "string",
+                        "description": "Hardware spec if creating a runtime (default: auto)",
+                    },
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                },
+            },
+            "handler": service.handle_bootstrap_drive,
+        },
+        "colab_inject_secret": {
+            "title": "Inject an operator-allowlisted secret into Colab session RAM",
+            "description": (
+                "Resolve an explicitly allowlisted secret (via COLAB_MCP_SECRET_MAP or "
+                "COLAB_MCP_ALLOWED_ENV) locally and set it as an environment variable in the "
+                "Colab kernel RAM without exposing its value in prompts, logs, or remote disk."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Allowlisted environment variable name to inject",
+                    },
+                    "spec": {
+                        "type": "string",
+                        "description": "Hardware spec if creating a runtime (default: auto)",
+                    },
+                    "slot": {"type": "string", "description": "Optional named machine slot"},
+                },
+                "required": ["name"],
+            },
+            "handler": service.handle_inject_secret,
+        },
+        "colab_list": {
+            "title": "List active Colab runtimes and managed slots",
+            "description": (
+                "List sanitized active Colab runtimes (proxy JWTs redacted) alongside "
+                "managed local slots with uptime, idle duration, stale status, kernel state, "
+                "active keepalive, and Drive auto-refresh diagnostics."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prune_stale": {
+                        "type": "boolean",
+                        "description": (
+                            "Remove dead/reclaimed local slots not present in active "
+                            "runtimes (default: false)"
+                        ),
+                    },
+                },
+            },
+            "handler": service.handle_list,
+        },
+        "colab_delete": {
+            "title": "Delete a Colab runtime and stop billing compute units",
+            "description": (
+                "Destroy the specified (or currently managed) Colab runtime immediately and "
+                "stop any active keepalive, Drive auto-refresh, or job-exit watchers for it."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "runtime": {
+                        "type": "string",
+                        "description": "Optional runtime name; defaults to managed slot",
+                    },
+                    "slot": {
+                        "type": "string",
+                        "description": "Optional named machine slot to delete",
+                    },
+                },
+            },
+            "handler": service.handle_delete,
+        },
+    }

@@ -58,14 +58,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--slot", default=None)
     p_ens.add_argument("--spec", default="auto")
     p_ens.add_argument("--new-session", action="store_true")
+    p_ens.add_argument(
+        "--wait-timeout",
+        type=int,
+        default=0,
+        help="Max seconds to poll when no candidate spec has capacity (0..600)",
+    )
+    p_ens.add_argument(
+        "--retry-interval",
+        type=int,
+        default=20,
+        help="Seconds between capacity poll retries (default: 20)",
+    )
+    p_ens.add_argument(
+        "--keepalive",
+        type=int,
+        default=None,
+        help="Bounded idle keepalive in minutes (0 disables)",
+    )
+    p_ens.add_argument(
+        "--auto-delete-on-expire",
+        action="store_true",
+        help="Delete runtime automatically when keepalive expires",
+    )
 
-    p_exec = sub.add_parser("exec", help="Execute Python code or a .py file inside a Colab session")
+    p_exec = sub.add_parser(
+        "exec", help="Execute Python code, a .py file, or a shell command inside a Colab session"
+    )
     p_exec.add_argument("--slot", default=None)
     p_exec.add_argument("--spec", default="auto")
     p_exec.add_argument("--code", default="")
     p_exec.add_argument("--file", type=Path, default=None)
+    p_exec.add_argument(
+        "--command",
+        dest="shell_command",
+        default=None,
+        help="Shell command to run on Colab",
+    )
+    p_exec.add_argument("--workdir", default=None, help="Working directory for --command")
     p_exec.add_argument("--no-keep", action="store_true", help="Delete runtime after execution")
     p_exec.add_argument("--max-continuations", type=int, default=6)
+    p_exec.add_argument("script_args", nargs="*")
 
     p_up = sub.add_parser("upload", help="Upload a local file or directory to Colab")
     p_up.add_argument("--slot", default=None)
@@ -73,6 +106,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--local", required=True)
     p_up.add_argument("--remote", required=True)
     p_up.add_argument("-r", "--recursive", action="store_true")
+    p_up.add_argument(
+        "--pack",
+        action="store_true",
+        help="Pack directory as .tar.gz and extract on Colab (faster for many small files)",
+    )
+    p_up.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Parallel file transfers for recursive REST upload (1..8, default: 4)",
+    )
     p_up.add_argument(
         "--exclude",
         action="append",
@@ -91,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--remote", required=True)
     p_dl.add_argument("--local", required=True)
     p_dl.add_argument("-r", "--recursive", action="store_true")
+    p_dl.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Parallel file transfers for recursive REST download (1..8, default: 4)",
+    )
 
     p_ins = sub.add_parser("inspect", help="Non-blocking inspection and kernel control")
     p_ins.add_argument(
@@ -114,7 +164,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_job.add_argument("--spec", default="auto")
     p_job.add_argument("--code", default="")
     p_job.add_argument("--file", type=Path, default=None)
+    p_job.add_argument(
+        "--command",
+        dest="shell_command",
+        default=None,
+        help="Shell command to run detached",
+    )
     p_job.add_argument("--workdir", default=None)
+    p_job.add_argument(
+        "--post-command",
+        default=None,
+        help="Shell command run after job exit (even on failure) before terminal status",
+    )
+    p_job.add_argument(
+        "--delete-runtime-on-exit",
+        action="store_true",
+        help="Delete runtime automatically when the detached job finishes",
+    )
+    p_job.add_argument(
+        "--all-slots",
+        action="store_true",
+        help="Aggregate detached jobs across all active managed slots (for action='list')",
+    )
     p_job.add_argument("--tail-bytes", type=int, default=None)
     p_job.add_argument("--offset", type=int, default=None)
     p_job.add_argument("--force", action="store_true")
@@ -139,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-verify-quota",
         action="store_true",
         help="Skip remote `rclone about` verification on Colab for fast mid-job hot-refresh",
+    )
+    p_drv.add_argument(
+        "--auto-refresh",
+        type=int,
+        default=None,
+        help="Background hot-refresh cadence in minutes (15..55, or 0 to disable)",
     )
 
     p_sec = sub.add_parser("inject-secret", help="Inject an allowlisted secret into Colab RAM")
@@ -183,20 +260,34 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
     elif args.command == "list":
         out = svc.handle_list({"prune_stale": bool(args.prune_stale)})
     elif args.command == "ensure":
-        out = svc.handle_ensure_runtime(
-            {"slot": args.slot, "spec": args.spec, "new_session": args.new_session}
-        )
+        ens_args: dict[str, object] = {
+            "slot": args.slot,
+            "spec": args.spec,
+            "new_session": args.new_session,
+            "wait_timeout_seconds": args.wait_timeout,
+            "retry_interval_seconds": args.retry_interval,
+            "auto_delete_on_expire": bool(args.auto_delete_on_expire),
+        }
+        if args.keepalive is not None:
+            ens_args["keepalive_minutes"] = args.keepalive
+        out = svc.handle_ensure_runtime(ens_args)
     elif args.command == "exec":
-        code = args.file.read_text(encoding="utf-8") if args.file else args.code
-        out = svc.handle_exec(
-            {
-                "slot": args.slot,
-                "spec": args.spec,
-                "code": code,
-                "keep": not args.no_keep,
-                "max_continuations": args.max_continuations,
-            }
-        )
+        exec_args: dict[str, object] = {
+            "slot": args.slot,
+            "spec": args.spec,
+            "keep": not args.no_keep,
+            "max_continuations": args.max_continuations,
+        }
+        if args.file:
+            exec_args["path"] = str(args.file)
+            exec_args["args"] = list(args.script_args)
+        elif args.shell_command:
+            exec_args["command"] = args.shell_command
+            if args.workdir:
+                exec_args["workdir"] = args.workdir
+        else:
+            exec_args["code"] = args.code
+        out = svc.handle_exec(exec_args)
     elif args.command == "upload":
         upload_args: dict[str, object] = {
             "slot": args.slot,
@@ -204,6 +295,8 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             "local_path": args.local,
             "remote_path": args.remote,
             "recursive": bool(args.recursive),
+            "pack": bool(args.pack),
+            "concurrency": args.concurrency,
         }
         if args.no_default_excludes:
             upload_args["exclude"] = list(args.exclude or [])
@@ -218,6 +311,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
                 "remote_path": args.remote,
                 "local_path": args.local,
                 "recursive": bool(args.recursive),
+                "concurrency": args.concurrency,
             }
         )
     elif args.command == "inspect":
@@ -241,8 +335,12 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             "job_id": args.job_id,
             "code": args.code,
             "path": str(args.file) if args.file else None,
+            "command": args.shell_command,
             "args": list(args.script_args),
             "workdir": args.workdir,
+            "post_command": args.post_command,
+            "delete_runtime_on_exit": bool(args.delete_runtime_on_exit),
+            "all_slots": bool(args.all_slots),
             "force": bool(args.force),
         }
         if args.tail_bytes is not None:
@@ -260,6 +358,8 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
         }
         if args.min_ttl is not None:
             drv_args["min_ttl_seconds"] = args.min_ttl
+        if args.auto_refresh is not None:
+            drv_args["auto_refresh_minutes"] = args.auto_refresh
         out = svc.handle_bootstrap_drive(drv_args)
     elif args.command == "inject-secret":
         out = svc.handle_inject_secret(
