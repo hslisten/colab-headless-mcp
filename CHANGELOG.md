@@ -2,6 +2,17 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.5.0] - 2026-12-10
+
+### Added
+- **Granular `delete_runtime_on` policies & safe `kill` (`job`)**: `job(action="start")` now supports `delete_runtime_on="never" | "on_finish" | "on_success" | "always"`. Both `delete_runtime_on_exit=true` and `delete_runtime_on="on_finish"` delete the VM only on natural termination (`succeeded`/`failed`), never when a job is manually `killed`. `job(action="kill")` now defaults to `keep_runtime=true`, cancelling active auto-delete watchers before signaling so rare GPUs and staged `/tmp` caches stay intact for hot restarts. Added `job(action="watch")` to dynamically enable, update, or cancel auto-delete on already-running jobs.
+- **Concurrent multi-slot fleet dashboard (`job(action="list", all_slots=true, tail_lines=...)`)**: aggregates slots in parallel via `ThreadPoolExecutor`, enriches each slot with `uptime_minutes`, `kernel_state`, and active lifecycle policies, and optionally attaches the last `N` non-empty log lines (`tail_lines=1..50`) alongside live GPU/RAM/disk telemetry in a single call.
+- **Live slot rename & swap (`ensure_runtime(slot=..., rename_to=..., swap=...)`)**: atomically renames or swaps managed slot names in `StateStore` and migrates active keepalive, Drive auto-refresh, and job-exit watchers without restarting VMs.
+
+### Changed
+- **Cleaner unprefixed MCP tool names**: published tool names drop the redundant `colab_` prefix (`status`, `ensure_runtime`, `exec`, `job`, `inspect`, `upload`, `download`, `bootstrap_drive`, `inject_secret`, `list`, `delete`) to prevent `colab_colab_*` duplication in MCP hosts, while `McpStdioServer` continues to accept legacy `colab_*` aliases on `tools/call`.
+- **Forward non-secret custom `client_id` to ephemeral Drive config (`bootstrap_drive`)**: when local `rclone.conf` specifies a custom OAuth `client_id`, `bootstrap_drive` writes only the non-secret `client_id` alongside the short-lived `access_token` into `/dev/shm/.colab_rclone_ephemeral.conf` (`client_secret` and `refresh_token` remain strictly local), eliminating rclone's shared `client_id` rate-limit notice on Colab.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

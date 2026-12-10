@@ -435,11 +435,16 @@ def get_job_logs(
     return res
 
 
+MAX_LIST_TAIL_LINES = 50
+
+
 def list_jobs(
     client: ColabUpstreamClient,
     runtime_name: str,
     *,
     stale_threshold_s: float = STALE_HEARTBEAT_THRESHOLD_S,
+    tail_lines: int = 0,
+    tail_bytes: int = 4096,
 ) -> dict[str, Any]:
     """List all detached jobs on a runtime via Jupyter Contents + Files APIs (non-blocking)."""
     conn = client.get_connection_info(runtime_name)
@@ -447,6 +452,9 @@ def list_jobs(
         listing = jupyter.list_remote_dir(client, runtime_name, JOBS_ROOT)
     except FileNotFoundError:
         return {"ok": True, "jobs": []}
+
+    clamped_lines = max(0, min(MAX_LIST_TAIL_LINES, int(tail_lines)))
+    clamped_bytes = max(256, min(jupyter.MAX_TAIL_BYTES, int(tail_bytes))) if clamped_lines else 0
 
     jobs_out: list[dict[str, Any]] = []
     for entry in listing.get("entries") or []:
@@ -463,6 +471,22 @@ def list_jobs(
                 json.loads(raw.decode("utf-8")),
                 stale_threshold_s=stale_threshold_s,
             )
+            if clamped_lines > 0:
+                log_path = f"{JOBS_ROOT}/{name}/output.log"
+                try:
+                    tail = jupyter.tail_remote_file(
+                        client,
+                        runtime_name,
+                        log_path,
+                        tail_bytes=clamped_bytes,
+                        conn=conn,
+                    )
+                    raw_lines = [ln for ln in tail["text"].splitlines() if ln.strip()]
+                    meta["log_bytes"] = tail["total_bytes"]
+                    meta["log_tail_lines"] = raw_lines[-clamped_lines:]
+                except FileNotFoundError:
+                    meta["log_bytes"] = 0
+                    meta["log_tail_lines"] = []
             jobs_out.append(meta)
         except Exception:
             jobs_out.append({"job_id": name, "status": "unknown"})

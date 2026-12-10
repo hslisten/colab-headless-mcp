@@ -27,6 +27,7 @@ class EphemeralDriveConfig:
     sanitized_token: str
     scope: str
     raw_access_token: str
+    client_id: str = ""
     team_drive: str = ""
     root_folder_id: str = ""
     expiry: str = ""
@@ -214,6 +215,7 @@ def mint_ephemeral_rclone_token(
         }
     )
     scope = section.get("scope", "drive").strip() or "drive"
+    client_id = section.get("client_id", "").strip()
     team_drive = section.get("team_drive", "").strip()
     root_folder_id = section.get("root_folder_id", "").strip()
     return EphemeralDriveConfig(
@@ -221,6 +223,7 @@ def mint_ephemeral_rclone_token(
         sanitized_token=sanitized_token,
         scope=scope,
         raw_access_token=access_token,
+        client_id=client_id,
         team_drive=team_drive,
         root_folder_id=root_folder_id,
         expiry=final_expiry,
@@ -235,6 +238,7 @@ def build_drive_bootstrap_code(
     sanitized_token: str,
     scope: str,
     *,
+    client_id: str = "",
     team_drive: str = "",
     root_folder_id: str = "",
     verify_quota: bool = True,
@@ -242,15 +246,18 @@ def build_drive_bootstrap_code(
     """Generate safe Colab kernel code to install SHA256-verified rclone and set RAM-only creds.
 
     In addition to `os.environ` variables inside the kernel, writes an atomic mode-0600
-    config inside Linux RAM-backed `/dev/shm` (tmpfs, never persistent disk, zero refresh_token)
-    and sets `RCLONE_CONFIG` so detached background jobs automatically pick up hot-refreshed
-    short-lived access tokens without restarting.
+    config inside Linux RAM-backed `/dev/shm` (tmpfs, never persistent disk, zero refresh_token
+    and zero client_secret) and sets `RCLONE_CONFIG` so detached background jobs automatically
+    pick up hot-refreshed short-lived access tokens without restarting. If the local remote uses
+    a custom OAuth `client_id` (non-secret), it is forwarded so remote `rclone` avoids shared
+    client_id warnings.
     """
     safe_remote = validate_remote_name(remote)
     env_prefix = safe_remote.upper().replace("-", "_")
     type_key = f"RCLONE_CONFIG_{env_prefix}_TYPE"
     scope_key = f"RCLONE_CONFIG_{env_prefix}_SCOPE"
     token_key = f"RCLONE_CONFIG_{env_prefix}_TOKEN"
+    client_id_key = f"RCLONE_CONFIG_{env_prefix}_CLIENT_ID"
     team_drive_key = f"RCLONE_CONFIG_{env_prefix}_TEAM_DRIVE"
     root_folder_key = f"RCLONE_CONFIG_{env_prefix}_ROOT_FOLDER_ID"
     remote_target = f"{safe_remote}:"
@@ -260,6 +267,8 @@ def build_drive_bootstrap_code(
         f"    os.environ[{scope_key!r}] = {scope!r}\n"
         f"    os.environ[{token_key!r}] = {sanitized_token!r}\n"
     )
+    if client_id:
+        env_lines += f"    os.environ[{client_id_key!r}] = {client_id!r}\n"
     if team_drive:
         env_lines += f"    os.environ[{team_drive_key!r}] = {team_drive!r}\n"
     if root_folder_id:
@@ -279,7 +288,7 @@ def build_drive_bootstrap_code(
         "def _install_rclone():\n"
         "    if shutil.which('rclone') is not None:\n"
         "        return\n"
-        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.3'}\n"
+        "    _hdr = {'User-Agent': 'colab-headless-mcp/0.5'}\n"
         "    try:\n"
         "        _ver_req = urllib.request.Request(\n"
         "            'https://downloads.rclone.org/version.txt', headers=_hdr\n"
@@ -318,7 +327,8 @@ def build_drive_bootstrap_code(
         "            ['apt-get', 'install', '-y', '-qq', 'rclone'], check=True, timeout=120\n"
         "        )\n"
         "\n"
-        "def _write_ram_rclone_conf(_remote, _scope, _token, _team_drive, _root_folder):\n"
+        "def _write_ram_rclone_conf(_remote, _scope, _token, _client_id, _team_drive, "
+        "_root_folder):\n"
         "    if not os.path.isdir('/dev/shm'):\n"
         "        return False\n"
         f"    _conf = {EPHEMERAL_SHM_RCLONE_CONF!r}\n"
@@ -326,6 +336,8 @@ def build_drive_bootstrap_code(
         "    if os.path.isfile(_conf):\n"
         "        _cp.read(_conf, encoding='utf-8')\n"
         "    _sec_map = {'type': 'drive', 'scope': _scope, 'token': _token}\n"
+        "    if _client_id:\n"
+        "        _sec_map['client_id'] = _client_id\n"
         "    if _team_drive:\n"
         "        _sec_map['team_drive'] = _team_drive\n"
         "    if _root_folder:\n"
@@ -349,8 +361,8 @@ def build_drive_bootstrap_code(
         "\n"
         "_install_rclone()\n"
         f"if _write_ram_rclone_conf({safe_remote!r}, {scope!r}, {sanitized_token!r}, "
-        f"{team_drive!r}, {root_folder_id!r}):\n"
-        f"    for _k in ({type_key!r}, {scope_key!r}, {token_key!r}, "
+        f"{client_id!r}, {team_drive!r}, {root_folder_id!r}):\n"
+        f"    for _k in ({type_key!r}, {scope_key!r}, {token_key!r}, {client_id_key!r}, "
         f"{team_drive_key!r}, {root_folder_key!r}):\n"
         "        os.environ.pop(_k, None)\n"
         "else:\n"

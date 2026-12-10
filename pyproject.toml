@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-headless-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Zero-dependency headless stdio MCP server and CLI for Google Colab runtimes with detached jobs, live GPU/RAM/disk telemetry, capacity polling, bounded keepalive, fast directory sync, and auto-refreshing RAM-only Drive staging"
 readme = "README.md"
 license = { text = "MIT" }

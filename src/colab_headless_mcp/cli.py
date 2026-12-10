@@ -54,9 +54,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove dead/reclaimed local slots missing from active runtimes",
     )
 
-    p_ens = sub.add_parser("ensure", help="Provision or reuse a Colab runtime and kernel session")
+    p_ens = sub.add_parser(
+        "ensure", help="Provision, reuse, keepalive, or rename/swap a Colab runtime slot"
+    )
     p_ens.add_argument("--slot", default=None)
     p_ens.add_argument("--spec", default="auto")
+    p_ens.add_argument(
+        "--rename-to",
+        default=None,
+        help="Rename an existing managed slot without restarting the VM",
+    )
+    p_ens.add_argument(
+        "--swap",
+        action="store_true",
+        help="Atomically swap slots when --rename-to already exists",
+    )
     p_ens.add_argument("--new-session", action="store_true")
     p_ens.add_argument(
         "--wait-timeout",
@@ -157,7 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--kernel-id", default=None)
 
     p_job = sub.add_parser("job", help="Manage detached background jobs on Colab")
-    p_job.add_argument("action", choices=("start", "status", "logs", "list", "kill"))
+    p_job.add_argument("action", choices=("start", "status", "logs", "list", "kill", "watch"))
     p_job.add_argument("--job-id", default=None)
     p_job.add_argument("--slot", default=None)
     p_job.add_argument("--runtime", default=None)
@@ -177,14 +189,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shell command run after job exit (even on failure) before terminal status",
     )
     p_job.add_argument(
+        "--delete-runtime-on",
+        choices=("never", "on_finish", "on_success", "always"),
+        default=None,
+        help=(
+            "Runtime auto-delete policy for start/watch "
+            "(default: never; on_finish preserves VM on manual kill)"
+        ),
+    )
+    p_job.add_argument(
         "--delete-runtime-on-exit",
         action="store_true",
-        help="Delete runtime automatically when the detached job finishes",
+        help="Shorthand for --delete-runtime-on on_finish",
+    )
+    p_job.add_argument(
+        "--no-keep-runtime",
+        action="store_true",
+        help="For action='kill': do not cancel active auto-delete watchers",
     )
     p_job.add_argument(
         "--all-slots",
         action="store_true",
         help="Aggregate detached jobs across all active managed slots (for action='list')",
+    )
+    p_job.add_argument(
+        "--tail-lines",
+        type=int,
+        default=0,
+        help="For action='list': include last N non-empty log lines per job (0..50)",
     )
     p_job.add_argument("--tail-bytes", type=int, default=None)
     p_job.add_argument("--offset", type=int, default=None)
@@ -268,6 +300,9 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             "retry_interval_seconds": args.retry_interval,
             "auto_delete_on_expire": bool(args.auto_delete_on_expire),
         }
+        if args.rename_to:
+            ens_args["rename_to"] = args.rename_to
+            ens_args["swap"] = bool(args.swap)
         if args.keepalive is not None:
             ens_args["keepalive_minutes"] = args.keepalive
         out = svc.handle_ensure_runtime(ens_args)
@@ -340,9 +375,13 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             "workdir": args.workdir,
             "post_command": args.post_command,
             "delete_runtime_on_exit": bool(args.delete_runtime_on_exit),
+            "keep_runtime": not bool(args.no_keep_runtime),
             "all_slots": bool(args.all_slots),
+            "tail_lines": int(args.tail_lines or 0),
             "force": bool(args.force),
         }
+        if args.delete_runtime_on is not None:
+            job_args["delete_runtime_on"] = args.delete_runtime_on
         if args.tail_bytes is not None:
             job_args["tail_bytes"] = args.tail_bytes
         if args.offset is not None:

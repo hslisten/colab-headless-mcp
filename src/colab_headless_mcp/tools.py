@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
 import http.client
 import json
@@ -29,9 +30,14 @@ from colab_headless_mcp.config import (
     parse_spec_candidates,
     redact_secrets,
 )
-from colab_headless_mcp.lifecycle import SlotLifecycleManager
+from colab_headless_mcp.lifecycle import SlotLifecycleManager, validate_delete_policy
 from colab_headless_mcp.schemas import MAX_WAIT_TIMEOUT_S, build_tool_registry
-from colab_headless_mcp.state import StateStore, resolve_runtime_name, resolve_slot_key
+from colab_headless_mcp.state import (
+    StateStore,
+    rename_slot,
+    resolve_runtime_name,
+    resolve_slot_key,
+)
 
 _TRANSIENT_STREAM_MARKERS: tuple[str, ...] = (
     "timed out",
@@ -337,6 +343,7 @@ class ColabService:
                 cfg.remote,
                 cfg.sanitized_token,
                 cfg.scope,
+                client_id=cfg.client_id,
                 team_drive=cfg.team_drive,
                 root_folder_id=cfg.root_folder_id,
                 verify_quota=False,
@@ -740,7 +747,53 @@ class ColabService:
             ),
         }
 
+    def _rename_managed_slot(
+        self,
+        slot: str | None,
+        rename_to: str,
+        *,
+        swap: bool = False,
+    ) -> dict[str, Any]:
+        reg = self.state.load()
+        src_slot = (
+            str(slot).strip() if slot and str(slot).strip() else str(reg.get("default_slot") or "")
+        )
+        dst_slot = rename_to.strip()
+        if not src_slot:
+            raise RuntimeError("No active default slot to rename; pass 'slot' explicitly.")
+        first_lock, second_lock = sorted((src_slot, dst_slot))
+        with self._slot_lock(first_lock), self._slot_lock(second_lock):
+            moved = rename_slot(self.state, src_slot, dst_slot, swap=swap)
+            self.lifecycle.rename_slot(src_slot, dst_slot, swap=bool(moved["swapped"]))
+        entry = moved["entry"]
+        out: dict[str, Any] = {
+            "ok": True,
+            "old_slot": moved["old_slot"],
+            "slot": moved["slot"],
+            "swapped": moved["swapped"],
+            "runtime": entry.get("runtime"),
+            "session": entry.get("session"),
+            "spec": entry.get("spec"),
+        }
+        if moved["swapped"] and isinstance(moved.get("other_entry"), dict):
+            other = moved["other_entry"]
+            out["swapped_with"] = {
+                "slot": moved["old_slot"],
+                "runtime": other.get("runtime"),
+                "session": other.get("session"),
+                "spec": other.get("spec"),
+            }
+        return out
+
     def handle_ensure_runtime(self, args: dict[str, Any]) -> dict[str, Any]:
+        rename_to_raw = args.get("rename_to")
+        if rename_to_raw is not None and str(rename_to_raw).strip():
+            slot = args.get("slot")
+            return self._rename_managed_slot(
+                str(slot) if slot else None,
+                str(rename_to_raw),
+                swap=bool(args.get("swap", False)),
+            )
         spec = str(args.get("spec", "auto")).strip() or "auto"
         new_session = bool(args.get("new_session", False))
         slot = args.get("slot")
@@ -987,7 +1040,14 @@ class ColabService:
             script_args = [str(x) for x in (args.get("args") or [])]
             workdir = str(args["workdir"]) if args.get("workdir") else None
             post_command = str(args["post_command"]) if args.get("post_command") else None
-            delete_on_exit = bool(args.get("delete_runtime_on_exit", False))
+            policy_raw = args.get("delete_runtime_on")
+            if policy_raw is not None and str(policy_raw).strip():
+                delete_policy = validate_delete_policy(str(policy_raw))
+            elif bool(args.get("delete_runtime_on_exit", False)):
+                delete_policy = "on_finish"
+            else:
+                delete_policy = "never"
+            delete_on_exit = delete_policy != "never"
             spec = str(args.get("spec", "auto")).strip() or "auto"
             slot = args.get("slot")
             slot_str = str(slot) if slot else None
@@ -1025,6 +1085,7 @@ class ColabService:
                     ensured["slot"],
                     ensured["runtime"],
                     resolved_job_id,
+                    policy=delete_policy,
                     poll_status_fn=lambda rt, jid: jobs.get_job_status(
                         self.client, rt, jid, tail_bytes=0
                     ),
@@ -1038,17 +1099,30 @@ class ColabService:
                     "runtime": ensured["runtime"],
                     "session": ensured["session"],
                     "spec": ensured["spec"],
+                    "delete_runtime_on": delete_policy,
                     "delete_runtime_on_exit": delete_on_exit,
                 }
             )
             return meta
 
         if action == "list" and bool(args.get("all_slots", False)):
-            return self._list_jobs_all_slots()
+            tail_lines = int(args.get("tail_lines", 0) or 0)
+            tail_bytes = int(args.get("tail_bytes", 4096) or 4096)
+            return self._list_jobs_all_slots(tail_lines=tail_lines, tail_bytes=tail_bytes)
 
         runtime_name = resolve_runtime_name(self.state, args.get("runtime"), args.get("slot"))
         if action == "list":
-            res = jobs.list_jobs(self.client, runtime_name)
+            tail_lines = int(args.get("tail_lines", 0) or 0)
+            tail_bytes = int(args.get("tail_bytes", 4096) or 4096)
+            if tail_lines > 0:
+                res = jobs.list_jobs(
+                    self.client,
+                    runtime_name,
+                    tail_lines=tail_lines,
+                    tail_bytes=tail_bytes,
+                )
+            else:
+                res = jobs.list_jobs(self.client, runtime_name)
             res["runtime"] = runtime_name
             return res
 
@@ -1075,15 +1149,58 @@ class ColabService:
             )
             res["runtime"] = runtime_name
             return res
+        if action == "watch":
+            policy_raw = args.get("delete_runtime_on")
+            if policy_raw is not None and str(policy_raw).strip():
+                delete_policy = validate_delete_policy(str(policy_raw))
+            elif "delete_runtime_on_exit" in args:
+                delete_policy = "on_finish" if bool(args.get("delete_runtime_on_exit")) else "never"
+            else:
+                delete_policy = "on_finish"
+            slot_arg = args.get("slot")
+            slot_key = str(slot_arg).strip() if slot_arg and str(slot_arg).strip() else ""
+            if not slot_key:
+                reg = self.state.load()
+                for k, v in (reg.get("slots") or {}).items():
+                    if isinstance(v, dict) and v.get("runtime") == runtime_name:
+                        slot_key = k
+                        break
+            if not slot_key:
+                slot_key = runtime_name
+            watch_res = self.lifecycle.watch_job_exit_delete(
+                slot_key,
+                runtime_name,
+                job_id,
+                policy=delete_policy,
+                poll_status_fn=lambda rt, jid: jobs.get_job_status(
+                    self.client, rt, jid, tail_bytes=0
+                ),
+                delete_fn=lambda s, rt: self._delete_runtime_internal(s, rt),
+            )
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "slot": slot_key,
+                "runtime": runtime_name,
+                "delete_runtime_on": watch_res["policy"],
+                "delete_runtime_on_exit": watch_res["enabled"],
+            }
         if action == "kill":
             force = bool(args.get("force", False))
+            keep_runtime = bool(args.get("keep_runtime", True))
             slot = args.get("slot")
             slot_str = str(slot) if slot else None
+            canceled_watches: list[str] = []
+            if keep_runtime:
+                canceled_watches = self.lifecycle.cancel_job_watch(
+                    runtime=runtime_name,
+                    job_id=job_id,
+                )
             with self._slot_lock(slot_str or runtime_name):
                 if self._probe_kernel_state(runtime_name) == "busy":
                     raise RuntimeError(
                         f"Main Jupyter kernel on {runtime_name} is currently busy; "
-                        "interrupt it via colab_inspect(action='interrupt') or wait before killing "
+                        "interrupt it via inspect(action='interrupt') or wait before killing "
                         f"job {job_id!r}."
                     )
                 session_name = self._resolve_session_for_runtime(runtime_name, slot=slot_str)
@@ -1096,47 +1213,81 @@ class ColabService:
             with contextlib.suppress(json.JSONDecodeError):
                 parsed = json.loads(exec_res["stdout"].strip())
             parsed["runtime"] = runtime_name
+            parsed["keep_runtime"] = keep_runtime
+            if canceled_watches:
+                parsed["canceled_auto_delete"] = True
             return parsed
 
         raise ValueError(
-            f"Unknown job action {action!r}; expected one of: start, status, logs, list, kill"
+            f"Unknown job action {action!r}; "
+            "expected one of: start, status, logs, list, kill, watch"
         )
 
-    def _list_jobs_all_slots(self) -> dict[str, Any]:
+    def _list_jobs_all_slots(
+        self,
+        *,
+        tail_lines: int = 0,
+        tail_bytes: int = 4096,
+    ) -> dict[str, Any]:
         rt_res = self.client.call_tool("list_runtimes", {}, timeout_s=60)
         active_names = _extract_active_runtime_names(rt_res["structured"] or rt_res["text"])
         reg = self.state.load()
-        slots_out: dict[str, Any] = {}
-        for slot_name, entry in (reg.get("slots") or {}).items():
-            if not isinstance(entry, dict):
-                continue
+        now = time.time()
+        slot_items = [
+            (slot_name, entry)
+            for slot_name, entry in (reg.get("slots") or {}).items()
+            if isinstance(entry, dict) and entry.get("runtime")
+        ]
+
+        def _inspect_slot(slot_name: str, entry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             rt_name = str(entry.get("runtime", ""))
-            if not rt_name:
-                continue
+            created_at = entry.get("created_at")
+            base: dict[str, Any] = {
+                "runtime": rt_name,
+                "spec": entry.get("spec"),
+            }
+            if isinstance(created_at, (int, float)):
+                base["uptime_minutes"] = round(max(0.0, (now - float(created_at)) / 60.0), 1)
+            lifecycle_info = self.lifecycle.describe_slot(slot_name)
+            if lifecycle_info:
+                base.update(lifecycle_info)
             if active_names is not None and rt_name not in active_names:
-                slots_out[slot_name] = {
-                    "runtime": rt_name,
-                    "spec": entry.get("spec"),
-                    "stale": True,
-                    "jobs": [],
-                }
-                continue
+                base["stale"] = True
+                base["kernel_state"] = "terminated"
+                base["jobs"] = []
+                return slot_name, base
+            base["stale"] = False
             try:
-                listed = jobs.list_jobs(self.client, rt_name)
-                slots_out[slot_name] = {
-                    "runtime": rt_name,
-                    "spec": entry.get("spec"),
-                    "stale": False,
-                    "jobs": listed.get("jobs", []),
-                }
+                base["kernel_state"] = self._probe_kernel_state(rt_name)
+                if tail_lines > 0:
+                    listed = jobs.list_jobs(
+                        self.client,
+                        rt_name,
+                        tail_lines=tail_lines,
+                        tail_bytes=tail_bytes,
+                    )
+                else:
+                    listed = jobs.list_jobs(self.client, rt_name)
+                base["jobs"] = listed.get("jobs", [])
             except Exception as exc:
-                slots_out[slot_name] = {
-                    "runtime": rt_name,
-                    "spec": entry.get("spec"),
-                    "stale": False,
-                    "error": redact_secrets(str(exc)[:200]),
-                    "jobs": [],
-                }
+                base["error"] = redact_secrets(str(exc)[:200])
+                base["jobs"] = []
+            return slot_name, base
+
+        slots_out: dict[str, Any] = {}
+        if len(slot_items) <= 1:
+            for slot_name, entry in slot_items:
+                k, v = _inspect_slot(slot_name, entry)
+                slots_out[k] = v
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(8, len(slot_items)),
+                thread_name_prefix="colab-fleet",
+            ) as pool:
+                futs = [pool.submit(_inspect_slot, sn, en) for sn, en in slot_items]
+                for fut in futs:
+                    k, v = fut.result()
+                    slots_out[k] = v
         return {"ok": True, "all_slots": True, "slots": slots_out}
 
     def handle_bootstrap_drive(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1174,6 +1325,7 @@ class ColabService:
                 cfg.remote,
                 cfg.sanitized_token,
                 cfg.scope,
+                client_id=cfg.client_id,
                 team_drive=cfg.team_drive,
                 root_folder_id=cfg.root_folder_id,
                 verify_quota=verify_quota,

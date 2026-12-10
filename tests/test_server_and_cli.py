@@ -142,7 +142,8 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "ping"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "colab_status"}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "status"}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "colab_status"}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "nonexistent"}},
         {"jsonrpc": "2.0", "id": 6, "method": "unknown/method"},
     ]
@@ -159,31 +160,37 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
 
     tools = {t["name"]: t for t in responses[2]["result"]["tools"]}
     assert set(tools) == {
-        "colab_status",
-        "colab_ensure_runtime",
-        "colab_exec",
-        "colab_job",
-        "colab_inspect",
-        "colab_upload",
-        "colab_download",
-        "colab_bootstrap_drive",
-        "colab_inject_secret",
-        "colab_list",
-        "colab_delete",
+        "status",
+        "ensure_runtime",
+        "exec",
+        "job",
+        "inspect",
+        "upload",
+        "download",
+        "bootstrap_drive",
+        "inject_secret",
+        "list",
+        "delete",
     }
     # Ensure schema descriptions stay synchronized with SPECS (no phantom gpu_l4_highmem).
-    ensure_desc = tools["colab_ensure_runtime"]["description"]
+    ensure_desc = tools["ensure_runtime"]["description"]
     assert "gpu_l4_highmem" not in ensure_desc
     for spec_name in SPECS:
         assert spec_name in ensure_desc
-    assert "path" in tools["colab_exec"]["inputSchema"]["properties"]
-    assert "command" in tools["colab_exec"]["inputSchema"]["properties"]
-    assert "wait_timeout_seconds" in tools["colab_ensure_runtime"]["inputSchema"]["properties"]
-    assert "keepalive_minutes" in tools["colab_ensure_runtime"]["inputSchema"]["properties"]
-    assert "auto_refresh_minutes" in tools["colab_bootstrap_drive"]["inputSchema"]["properties"]
+    assert "path" in tools["exec"]["inputSchema"]["properties"]
+    assert "command" in tools["exec"]["inputSchema"]["properties"]
+    assert "wait_timeout_seconds" in tools["ensure_runtime"]["inputSchema"]["properties"]
+    assert "keepalive_minutes" in tools["ensure_runtime"]["inputSchema"]["properties"]
+    assert "rename_to" in tools["ensure_runtime"]["inputSchema"]["properties"]
+    assert "delete_runtime_on" in tools["job"]["inputSchema"]["properties"]
+    assert "keep_runtime" in tools["job"]["inputSchema"]["properties"]
+    assert "tail_lines" in tools["job"]["inputSchema"]["properties"]
+    assert "auto_refresh_minutes" in tools["bootstrap_drive"]["inputSchema"]["properties"]
 
     by_id = {r["id"]: r for r in responses if r.get("id") is not None}
     assert by_id[4]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
+    # Legacy colab_* alias continues to dispatch transparently.
+    assert by_id[7]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
     assert by_id[5]["result"]["isError"] is True
     assert by_id[6]["error"]["code"] == -32601
     parse_errors = [r for r in responses if r.get("id") is None]
@@ -237,7 +244,7 @@ def test_run_script_cleans_up_temp_file_and_redacts_secret_errors(tmp_path: Path
                 "jsonrpc": "2.0",
                 "id": 9,
                 "method": "tools/call",
-                "params": {"name": "colab_inject_secret", "arguments": {"name": "MY_TOKEN"}},
+                "params": {"name": "inject_secret", "arguments": {"name": "MY_TOKEN"}},
             }
         )
         assert resp is not None
@@ -463,7 +470,7 @@ def test_mcp_stdio_server_dispatches_tool_calls_concurrently(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": "c1",
                 "method": "tools/call",
-                "params": {"name": "colab_list", "arguments": {}},
+                "params": {"name": "list", "arguments": {}},
             }
         ),
         json.dumps(
@@ -471,7 +478,7 @@ def test_mcp_stdio_server_dispatches_tool_calls_concurrently(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": "c2",
                 "method": "tools/call",
-                "params": {"name": "colab_list", "arguments": {}},
+                "params": {"name": "list", "arguments": {}},
             }
         ),
     ]
@@ -484,7 +491,7 @@ def test_mcp_stdio_server_dispatches_tool_calls_concurrently(tmp_path: Path):
         stderr=err_stream,
         max_workers=4,
     )
-    server._tools["colab_list"]["handler"] = slow_tool
+    server._tools["list"]["handler"] = slow_tool
     server.serve_forever()
 
     responses = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
@@ -930,4 +937,109 @@ def test_cli_v04_flags_end_to_end(tmp_path: Path, monkeypatch, capsys):
     )
     drv_out = json.loads(capsys.readouterr().out)
     assert drv_out["auto_refresh"]["auto_refresh_minutes"] == 40
+    service.close()
+
+
+def test_v05_kill_keep_runtime_watch_fleet_tail_and_slot_swap(tmp_path: Path, monkeypatch, capsys):
+    service, client = _make_service(tmp_path)
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    s_a = service.handle_ensure_runtime(
+        {"slot": "slot-a", "spec": "gpu_l4", "keepalive_minutes": 30}
+    )
+    s_b = service.handle_ensure_runtime({"slot": "slot-b", "spec": "cpu"})
+    client.active_runtimes_payload = {
+        "runtimes": [{"name": s_a["runtime"]}, {"name": s_b["runtime"]}]
+    }
+
+    # Start job with delete_runtime_on="always", then kill with default keep_runtime=True.
+    started = service.handle_job(
+        {
+            "action": "start",
+            "slot": "slot-a",
+            "job_id": "hot-job",
+            "command": "echo hi",
+            "delete_runtime_on": "always",
+        }
+    )
+    assert started["delete_runtime_on"] == "always"
+    assert service.lifecycle.describe_slot("slot-a")["auto_delete_policies"] == {
+        "hot-job": "always"
+    }
+
+    killed = service.handle_job({"action": "kill", "slot": "slot-a", "job_id": "hot-job"})
+    assert killed["keep_runtime"] is True
+    assert killed["canceled_auto_delete"] is True
+    assert "auto_delete_on_jobs" not in service.lifecycle.describe_slot("slot-a")
+
+    # Dynamically re-attach watcher via action="watch".
+    watched = service.handle_job(
+        {
+            "action": "watch",
+            "slot": "slot-a",
+            "job_id": "hot-job",
+            "delete_runtime_on": "on_success",
+        }
+    )
+    assert watched["delete_runtime_on"] == "on_success"
+    assert service.lifecycle.describe_slot("slot-a")["auto_delete_policies"] == {
+        "hot-job": "on_success"
+    }
+
+    # Swap slot-a and slot-b via ensure_runtime(rename_to=..., swap=True).
+    swapped = service.handle_ensure_runtime({"slot": "slot-a", "rename_to": "slot-b", "swap": True})
+    assert swapped["swapped"] is True
+    assert swapped["slot"] == "slot-b"
+    assert swapped["runtime"] == s_a["runtime"]
+    assert service.lifecycle.describe_slot("slot-b")["auto_delete_policies"] == {
+        "hot-job": "on_success"
+    }
+
+    # Fleet dashboard list with tail_lines=2 runs concurrently across slots.
+    monkeypatch.setattr(
+        jobs,
+        "list_jobs",
+        lambda _c, rt, tail_lines=0, tail_bytes=4096: {
+            "ok": True,
+            "jobs": [
+                {
+                    "job_id": f"j-{rt[-1]}",
+                    "status": "running",
+                    "log_tail_lines": ["line1", "line2"][-tail_lines:] if tail_lines else [],
+                }
+            ],
+        },
+    )
+    fleet = service.handle_job({"action": "list", "all_slots": True, "tail_lines": 2})
+    assert fleet["all_slots"] is True
+    assert fleet["slots"]["slot-b"]["kernel_state"] == "idle"
+    assert fleet["slots"]["slot-b"]["auto_delete_policies"] == {"hot-job": "on_success"}
+    assert fleet["slots"]["slot-b"]["jobs"][0]["log_tail_lines"] == ["line1", "line2"]
+
+    # CLI ensure --rename-to and job watch / list --tail-lines work end-to-end.
+    assert (
+        cli.main(["ensure", "--slot", "slot-b", "--rename-to", "slot-primary"], service=service)
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["slot"] == "slot-primary"
+    assert (
+        cli.main(
+            [
+                "job",
+                "watch",
+                "--slot",
+                "slot-primary",
+                "--job-id",
+                "hot-job",
+                "--delete-runtime-on",
+                "never",
+            ],
+            service=service,
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["delete_runtime_on"] == "never"
     service.close()

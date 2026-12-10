@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from colab_headless_mcp.state import StateStore, resolve_runtime_name, resolve_slot_key
+from colab_headless_mcp.state import (
+    StateStore,
+    rename_slot,
+    resolve_runtime_name,
+    resolve_slot_key,
+)
 
 
 def test_legacy_flat_state_migrates_cleanly(tmp_path: Path):
@@ -70,3 +75,32 @@ def test_slot_resolution_and_empty_cleanup(tmp_path: Path):
     assert not (tmp_path / "state.json").exists()
     with pytest.raises(RuntimeError, match="No active runtime"):
         resolve_runtime_name(store)
+
+
+def test_rename_slot_and_swap(tmp_path: Path):
+    store = StateStore(tmp_path / "state.json")
+    store.save(
+        {
+            "default_slot": "a",
+            "slots": {
+                "a": {"runtime": "runtimes/r-l4", "spec": "gpu_l4"},
+                "b": {"runtime": "runtimes/r-t4", "spec": "gpu_t4_highmem"},
+            },
+        }
+    )
+    moved = rename_slot(store, "a", "c")
+    assert moved["swapped"] is False
+    loaded = store.load()
+    assert loaded["default_slot"] == "c"
+    assert "a" not in loaded["slots"]
+    assert loaded["slots"]["c"]["runtime"] == "runtimes/r-l4"
+
+    with pytest.raises(ValueError, match="swap=true"):
+        rename_slot(store, "c", "b", swap=False)
+
+    swapped = rename_slot(store, "c", "b", swap=True)
+    assert swapped["swapped"] is True
+    loaded2 = store.load()
+    assert loaded2["default_slot"] == "b"
+    assert loaded2["slots"]["b"]["runtime"] == "runtimes/r-l4"
+    assert loaded2["slots"]["c"]["runtime"] == "runtimes/r-t4"

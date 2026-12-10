@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from colab_headless_mcp import jupyter
+from colab_headless_mcp import jobs, jupyter
 from colab_headless_mcp.config import MAX_CONTINUATIONS_LIMIT, valid_specs_summary
 from colab_headless_mcp.lifecycle import (
+    JOB_DELETE_POLICIES,
     MAX_DRIVE_AUTO_REFRESH_MINUTES,
     MAX_KEEPALIVE_MINUTES,
     MIN_DRIVE_AUTO_REFRESH_MINUTES,
@@ -22,7 +23,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
     """Build the complete MCP tool metadata + bound handler dispatch map."""
     specs_text = valid_specs_summary()
     return {
-        "colab_status": {
+        "status": {
             "title": "Check Colab subscription, eligible hardware specs, and active runtimes",
             "description": (
                 "Query Google Colab subscription tier, eligible hardware accelerators "
@@ -32,16 +33,17 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             "inputSchema": {"type": "object", "properties": {}},
             "handler": service.handle_status,
         },
-        "colab_ensure_runtime": {
-            "title": "Create, reuse, wait-poll, or set keepalive on a Colab runtime",
+        "ensure_runtime": {
+            "title": "Create, reuse, wait-poll, keepalive, or rename/swap a Colab runtime slot",
             "description": (
                 "Provision or reuse an active Colab runtime and persistent Python kernel "
                 "session. Supports smart fallback aliases (auto, gpu_best, tpu_best, cpu_best) "
                 "or comma-separated minimum-spec priority lists (e.g. "
                 "'gpu_h100,gpu_a100_highmem,gpu_a100'). Set wait_timeout_seconds to poll until "
-                "an acceptable spec becomes available, and keepalive_minutes (with optional "
-                "auto_delete_on_expire) to prevent idle reclamation for a bounded duration. "
-                f"Valid specs: {specs_text}."
+                "an acceptable spec becomes available, keepalive_minutes (with optional "
+                "auto_delete_on_expire) to prevent idle reclamation for a bounded duration, or "
+                "rename_to (with optional swap=true) to remap/swap active slot names without "
+                f"restarting VMs. Valid specs: {specs_text}."
             ),
             "inputSchema": {
                 "type": "object",
@@ -56,6 +58,20 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                     "slot": {
                         "type": "string",
                         "description": "Named slot for parallel multi-runtime orchestration",
+                    },
+                    "rename_to": {
+                        "type": "string",
+                        "description": (
+                            "Rename an existing managed slot (and migrate its keepalive/Drive/"
+                            "job-watch controllers) without restarting the VM"
+                        ),
+                    },
+                    "swap": {
+                        "type": "boolean",
+                        "description": (
+                            "When rename_to already exists as an active slot, atomically swap "
+                            "the two slots and their controllers (default: false)"
+                        ),
                     },
                     "new_session": {
                         "type": "boolean",
@@ -99,13 +115,13 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_ensure_runtime,
         },
-        "colab_exec": {
+        "exec": {
             "title": "Execute Python code, a local script, or a shell command on Colab",
             "description": (
                 "Execute inline Python (`code`), a local `.py` file (`path` + `args`), or a "
                 "shell/argv command (`command`) inside a persistent Colab session. Uses 240 s "
                 "stream windows with automatic executionId continuation across transient proxy "
-                "drops. For long jobs (>10 min), prefer colab_job so the kernel stays responsive."
+                "drops. For long jobs (>10 min), prefer `job` so the kernel stays responsive."
             ),
             "inputSchema": {
                 "type": "object",
@@ -156,23 +172,26 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_exec,
         },
-        "colab_job": {
+        "job": {
             "title": "Run and monitor detached background jobs with live telemetry on Colab",
             "description": (
                 "Manage detached background Python or shell jobs under /tmp/colab-jobs/<job_id>/ "
                 "without blocking the main Jupyter kernel or risking HTTP proxy drops. "
                 "Actions: 'start' (launch inline `code`, local `.py` `path`, or shell `command`, "
-                "with optional `post_command` artifact hook and `delete_runtime_on_exit`), "
-                "'status' (non-blocking meta.json + live GPU/RAM/disk telemetry + log tail), "
-                "'logs' (non-blocking Range tail or incremental `offset` stream), "
-                "'list' (one slot or `all_slots=true`), 'kill' (terminate process group)."
+                "with optional `post_command` artifact hook and `delete_runtime_on` / "
+                "`delete_runtime_on_exit` policy), 'status' (non-blocking meta.json + live "
+                "GPU/RAM/disk telemetry + log tail), 'logs' (non-blocking Range tail or "
+                "incremental `offset` stream), 'list' (single slot or concurrent `all_slots=true` "
+                "fleet dashboard with optional `tail_lines`), 'kill' (terminate process group; "
+                "preserves runtime by default via `keep_runtime=true` so `/tmp` cache stays "
+                "intact), 'watch' (enable/update/disable runtime auto-delete on a running job)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "status", "logs", "list", "kill"],
+                        "enum": ["start", "status", "logs", "list", "kill", "watch"],
                         "description": "Job lifecycle action",
                     },
                     "job_id": {
@@ -211,25 +230,54 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                             "COLAB_JOB_EXIT_CODE, COLAB_JOB_DIR, COLAB_JOB_LOG"
                         ),
                     },
+                    "delete_runtime_on": {
+                        "type": "string",
+                        "enum": list(JOB_DELETE_POLICIES),
+                        "description": (
+                            "Runtime auto-delete policy for action='start' or 'watch': "
+                            "'never' (default), 'on_finish' (delete on succeeded/failed, keep VM "
+                            "if manually killed), 'on_success' (delete only on succeeded), "
+                            "'always' (delete on succeeded/failed/killed)"
+                        ),
+                    },
                     "delete_runtime_on_exit": {
                         "type": "boolean",
                         "description": (
-                            "Automatically delete the Colab runtime once the job (and optional "
-                            "post_command) reaches a terminal state (default: false)"
+                            "Shorthand for delete_runtime_on='on_finish' (automatically deletes "
+                            "the runtime when the job finishes naturally, while preserving the "
+                            "VM if manually killed; default: false)"
+                        ),
+                    },
+                    "keep_runtime": {
+                        "type": "boolean",
+                        "description": (
+                            "For action='kill': cancel any active auto-delete watcher before "
+                            "killing so the VM and /tmp data stay alive for restarts "
+                            "(default: true)"
                         ),
                     },
                     "all_slots": {
                         "type": "boolean",
                         "description": (
-                            "Aggregate detached jobs across every active managed slot "
+                            "Aggregate detached jobs, telemetry, and slot diagnostics "
+                            "concurrently across every active managed slot "
                             "(for action='list', default: false)"
+                        ),
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": jobs.MAX_LIST_TAIL_LINES,
+                        "description": (
+                            "For action='list': attach last N non-empty log lines per job "
+                            f"(0..{jobs.MAX_LIST_TAIL_LINES}, default: 0)"
                         ),
                     },
                     "tail_bytes": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": jupyter.MAX_TAIL_BYTES,
-                        "description": "Trailing or chunk log bytes to return on status/logs",
+                        "description": "Trailing or chunk log bytes to return on status/logs/list",
                     },
                     "offset": {
                         "type": "integer",
@@ -254,7 +302,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_job,
         },
-        "colab_inspect": {
+        "inspect": {
             "title": "Non-blocking inspection and kernel control on Colab",
             "description": (
                 "Inspect or rescue a running Colab runtime strictly via Jupyter REST APIs "
@@ -301,7 +349,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_inspect,
         },
-        "colab_upload": {
+        "upload": {
             "title": "Upload a local file or directory to Colab",
             "description": (
                 "Upload binary/archive files (or directories with recursive=true) directly to "
@@ -355,7 +403,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_upload,
         },
-        "colab_download": {
+        "download": {
             "title": "Download a file or directory from Colab to local disk",
             "description": (
                 "Stream-download files (or directories with recursive=true) from Colab via "
@@ -392,7 +440,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_download,
         },
-        "colab_bootstrap_drive": {
+        "bootstrap_drive": {
             "title": "Install SHA256-verified rclone on Colab with ephemeral Drive access",
             "description": (
                 "Install rclone inside the Colab runtime and write ONLY a short-lived (~1h) "
@@ -450,7 +498,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_bootstrap_drive,
         },
-        "colab_inject_secret": {
+        "inject_secret": {
             "title": "Inject an operator-allowlisted secret into Colab session RAM",
             "description": (
                 "Resolve an explicitly allowlisted secret (via COLAB_MCP_SECRET_MAP or "
@@ -474,7 +522,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_inject_secret,
         },
-        "colab_list": {
+        "list": {
             "title": "List active Colab runtimes and managed slots",
             "description": (
                 "List sanitized active Colab runtimes (proxy JWTs redacted) alongside "
@@ -495,7 +543,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_list,
         },
-        "colab_delete": {
+        "delete": {
             "title": "Delete a Colab runtime and stop billing compute units",
             "description": (
                 "Destroy the specified (or currently managed) Colab runtime immediately and "

@@ -19,6 +19,20 @@ MIN_DRIVE_AUTO_REFRESH_MINUTES = 15
 MAX_DRIVE_AUTO_REFRESH_MINUTES = 55
 DEFAULT_JOB_WATCH_POLL_S = 30.0
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"succeeded", "failed", "killed"})
+JOB_DELETE_POLICIES: dict[str, frozenset[str]] = {
+    "never": frozenset(),
+    "on_finish": frozenset({"succeeded", "failed"}),
+    "on_success": frozenset({"succeeded"}),
+    "always": TERMINAL_JOB_STATUSES,
+}
+
+
+def validate_delete_policy(policy: str) -> str:
+    cleaned = policy.strip().lower()
+    if cleaned not in JOB_DELETE_POLICIES:
+        allowed = ", ".join(JOB_DELETE_POLICIES)
+        raise ValueError(f"Invalid delete_runtime_on policy {policy!r}; expected one of: {allowed}")
+    return cleaned
 
 
 @dataclass
@@ -58,6 +72,7 @@ class _JobExitWatchEntry:
     slot: str
     runtime: str
     job_id: str
+    policy: str = "on_finish"
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     last_status: str = "running"
@@ -151,8 +166,8 @@ class SlotLifecycleManager:
                         delete_fn(entry.slot, entry.runtime)
             finally:
                 with self._lock:
-                    if self._keepalives.get(slot) is entry:
-                        self._keepalives.pop(slot, None)
+                    if self._keepalives.get(entry.slot) is entry:
+                        self._keepalives.pop(entry.slot, None)
 
         thread = threading.Thread(
             target=_loop,
@@ -255,8 +270,8 @@ class SlotLifecycleManager:
                         wait_next = retry_s
             finally:
                 with self._lock:
-                    if self._drive_refreshers.get(slot) is entry:
-                        self._drive_refreshers.pop(slot, None)
+                    if self._drive_refreshers.get(entry.slot) is entry:
+                        self._drive_refreshers.pop(entry.slot, None)
 
         thread = threading.Thread(
             target=_loop,
@@ -289,18 +304,36 @@ class SlotLifecycleManager:
         runtime: str,
         job_id: str,
         *,
+        policy: str = "on_finish",
         poll_status_fn: Callable[[str, str], dict[str, Any]],
         delete_fn: Callable[[str, str], Any],
         poll_interval_s: float = DEFAULT_JOB_WATCH_POLL_S,
-    ) -> None:
-        """Delete `runtime` automatically once detached `job_id` reaches a terminal status."""
+    ) -> dict[str, Any]:
+        """Watch detached `job_id` and delete `runtime` according to `policy`.
+
+        Policies:
+        - ``"never"``: cancel any existing watcher without deleting.
+        - ``"on_finish"`` (default): delete on ``succeeded`` or ``failed``, preserving the VM
+          if the job is manually ``killed``.
+        - ``"on_success"``: delete only on ``succeeded``.
+        - ``"always"``: delete on ``succeeded``, ``failed``, or ``killed``.
+        """
+        resolved_policy = validate_delete_policy(policy)
         key = (slot, job_id)
         with self._lock:
             prev = self._job_watchers.pop(key, None)
         if prev is not None:
             prev.stop_event.set()
+        if resolved_policy == "never":
+            return {"enabled": False, "policy": "never", "job_id": job_id}
 
-        entry = _JobExitWatchEntry(slot=slot, runtime=runtime, job_id=job_id)
+        delete_statuses = JOB_DELETE_POLICIES[resolved_policy]
+        entry = _JobExitWatchEntry(
+            slot=slot,
+            runtime=runtime,
+            job_id=job_id,
+            policy=resolved_policy,
+        )
         step_s = max(0.01, float(poll_interval_s))
 
         def _loop() -> None:
@@ -323,13 +356,15 @@ class SlotLifecycleManager:
                     with self._lock:
                         entry.last_status = status
                     if status in TERMINAL_JOB_STATUSES:
-                        with contextlib.suppress(Exception):
-                            delete_fn(entry.slot, entry.runtime)
+                        if status in delete_statuses and not entry.stop_event.is_set():
+                            with contextlib.suppress(Exception):
+                                delete_fn(entry.slot, entry.runtime)
                         return
             finally:
                 with self._lock:
-                    if self._job_watchers.get(key) is entry:
-                        self._job_watchers.pop(key, None)
+                    cur_key = (entry.slot, entry.job_id)
+                    if self._job_watchers.get(cur_key) is entry:
+                        self._job_watchers.pop(cur_key, None)
 
         thread = threading.Thread(
             target=_loop,
@@ -340,6 +375,81 @@ class SlotLifecycleManager:
         with self._lock:
             self._job_watchers[key] = entry
         thread.start()
+        return {"enabled": True, "policy": resolved_policy, "job_id": job_id}
+
+    def cancel_job_watch(
+        self,
+        *,
+        slot: str | None = None,
+        runtime: str | None = None,
+        job_id: str | None = None,
+    ) -> list[str]:
+        """Cancel job-exit auto-delete watchers matching the given filter."""
+        with self._lock:
+            matched = [
+                k
+                for k, e in self._job_watchers.items()
+                if (slot is None or e.slot == slot)
+                and (runtime is None or e.runtime == runtime)
+                and (job_id is None or e.job_id == job_id)
+            ]
+            entries = [self._job_watchers.pop(k) for k in matched]
+        for entry in entries:
+            entry.stop_event.set()
+        return sorted({entry.job_id for entry in entries})
+
+    def rename_slot(self, old_slot: str, new_slot: str, *, swap: bool = False) -> None:
+        """Atomically re-key active lifecycle controllers when a slot is renamed or swapped."""
+        with self._lock:
+            if swap:
+                ka_old = self._keepalives.pop(old_slot, None)
+                ka_new = self._keepalives.pop(new_slot, None)
+                if ka_old is not None:
+                    ka_old.slot = new_slot
+                    self._keepalives[new_slot] = ka_old
+                if ka_new is not None:
+                    ka_new.slot = old_slot
+                    self._keepalives[old_slot] = ka_new
+
+                dr_old = self._drive_refreshers.pop(old_slot, None)
+                dr_new = self._drive_refreshers.pop(new_slot, None)
+                if dr_old is not None:
+                    dr_old.slot = new_slot
+                    self._drive_refreshers[new_slot] = dr_old
+                if dr_new is not None:
+                    dr_new.slot = old_slot
+                    self._drive_refreshers[old_slot] = dr_new
+
+                jw_old = [
+                    self._job_watchers.pop(k) for k in list(self._job_watchers) if k[0] == old_slot
+                ]
+                jw_new = [
+                    self._job_watchers.pop(k) for k in list(self._job_watchers) if k[0] == new_slot
+                ]
+                for item in jw_old:
+                    item.slot = new_slot
+                    self._job_watchers[(new_slot, item.job_id)] = item
+                for item in jw_new:
+                    item.slot = old_slot
+                    self._job_watchers[(old_slot, item.job_id)] = item
+                return
+
+            ka = self._keepalives.pop(old_slot, None)
+            if ka is not None:
+                ka.slot = new_slot
+                self._keepalives[new_slot] = ka
+
+            dr = self._drive_refreshers.pop(old_slot, None)
+            if dr is not None:
+                dr.slot = new_slot
+                self._drive_refreshers[new_slot] = dr
+
+            jw_moved = [
+                self._job_watchers.pop(k) for k in list(self._job_watchers) if k[0] == old_slot
+            ]
+            for item in jw_moved:
+                item.slot = new_slot
+                self._job_watchers[(new_slot, item.job_id)] = item
 
     # ------------------------------------------------------------------
     # Inspection & cleanup
@@ -375,11 +485,12 @@ class SlotLifecycleManager:
                     dr_info["last_error"] = dr.last_error
                 info["drive_auto_refresh"] = dr_info
 
-            watched_jobs = [
-                w.job_id for (w_slot, _), w in self._job_watchers.items() if w_slot == slot
-            ]
-            if watched_jobs:
-                info["auto_delete_on_jobs"] = sorted(watched_jobs)
+            watched_entries = [w for (w_slot, _), w in self._job_watchers.items() if w_slot == slot]
+            if watched_entries:
+                info["auto_delete_on_jobs"] = sorted(w.job_id for w in watched_entries)
+                info["auto_delete_policies"] = {
+                    w.job_id: w.policy for w in sorted(watched_entries, key=lambda x: x.job_id)
+                }
         return info
 
     def cancel_slot(self, slot: str) -> None:

@@ -159,6 +159,72 @@ def test_job_exit_watcher_deletes_runtime_on_terminal_status():
         poll_interval_s=0.02,
     )
     assert mgr.describe_slot("gpu")["auto_delete_on_jobs"] == ["train-1"]
+    assert mgr.describe_slot("gpu")["auto_delete_policies"] == {"train-1": "on_finish"}
     assert deleted.wait(timeout=2.0) is True
     assert deleted_targets == [("gpu", "runtimes/h100-1")]
+    mgr.close()
+
+
+def test_job_exit_watcher_policies_preserve_vm_on_manual_kill_and_support_slot_rename():
+    mgr = SlotLifecycleManager()
+    deleted_targets: list[tuple[str, str]] = []
+    deleted = threading.Event()
+
+    def delete_fn(slot: str, rt: str) -> None:
+        deleted_targets.append((slot, rt))
+        deleted.set()
+
+    # Default policy "on_finish" must NOT delete the VM when a job is manually killed.
+    mgr.watch_job_exit_delete(
+        "a100",
+        "runtimes/a100-1",
+        "j-killed",
+        policy="on_finish",
+        poll_status_fn=lambda _rt, _jid: {"status": "killed"},
+        delete_fn=delete_fn,
+        poll_interval_s=0.01,
+    )
+    time.sleep(0.08)
+    assert deleted.is_set() is False
+    assert deleted_targets == []
+    assert mgr.describe_slot("a100") == {}
+
+    # Policy "on_success" must NOT delete the VM on failed status.
+    mgr.watch_job_exit_delete(
+        "a100",
+        "runtimes/a100-1",
+        "j-failed",
+        policy="on_success",
+        poll_status_fn=lambda _rt, _jid: {"status": "failed"},
+        delete_fn=delete_fn,
+        poll_interval_s=0.01,
+    )
+    time.sleep(0.08)
+    assert deleted.is_set() is False
+
+    # cancel_job_watch + rename_slot/swap migrate controllers cleanly.
+    mgr.set_keepalive(
+        "slot-a",
+        "runtimes/r-a",
+        "s-a",
+        10,
+        probe_kernel_state=lambda _rt: "idle",
+        ping_fn=lambda _s: None,
+        delete_fn=delete_fn,
+        interval_s=10.0,
+    )
+    mgr.watch_job_exit_delete(
+        "slot-a",
+        "runtimes/r-a",
+        "j-run",
+        policy="always",
+        poll_status_fn=lambda _rt, _jid: {"status": "running"},
+        delete_fn=delete_fn,
+        poll_interval_s=10.0,
+    )
+    mgr.rename_slot("slot-a", "slot-b", swap=False)
+    assert mgr.describe_slot("slot-a") == {}
+    assert mgr.describe_slot("slot-b")["auto_delete_policies"] == {"j-run": "always"}
+    assert mgr.cancel_job_watch(runtime="runtimes/r-a", job_id="j-run") == ["j-run"]
+    assert "auto_delete_on_jobs" not in mgr.describe_slot("slot-b")
     mgr.close()

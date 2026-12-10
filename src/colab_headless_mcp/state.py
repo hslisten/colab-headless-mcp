@@ -146,6 +146,62 @@ def resolve_runtime_name(
     entry = slots.get(default_slot) if default_slot else None
     if entry and entry.get("runtime"):
         return str(entry["runtime"])
-    raise RuntimeError(
-        "No active runtime; call colab_ensure_runtime first or pass 'runtime'/'slot'"
-    )
+    raise RuntimeError("No active runtime; call ensure_runtime first or pass 'runtime'/'slot'")
+
+
+def rename_slot(
+    store: StateStore,
+    old_slot: str,
+    new_slot: str,
+    *,
+    swap: bool = False,
+) -> dict[str, Any]:
+    """Atomically rename a managed slot (or swap two active slots when `swap=True`)."""
+    src = old_slot.strip()
+    dst = new_slot.strip()
+    if not src or not dst:
+        raise ValueError("Both source slot and 'rename_to' must be non-empty")
+    if src == dst:
+        raise ValueError(f"Source and target slot are identical: {src!r}")
+
+    def _mutate(registry: dict[str, Any]) -> dict[str, Any]:
+        slots = registry.get("slots") or {}
+        if src not in slots:
+            raise KeyError(f"Unknown or inactive slot {src!r}; active slots: {list(slots)}")
+        swapped = dst in slots
+        if swapped and not swap:
+            raise ValueError(
+                f"Target slot {dst!r} already exists (runtime={slots[dst].get('runtime')}); "
+                "pass swap=true to exchange the two slots or choose an unused slot name."
+            )
+        now = time.time()
+        src_entry = dict(slots[src])
+        src_entry["updated_at"] = now
+        if swapped:
+            dst_entry = dict(slots[dst])
+            dst_entry["updated_at"] = now
+            slots[dst] = src_entry
+            slots[src] = dst_entry
+            if registry.get("default_slot") == src:
+                registry["default_slot"] = dst
+            elif registry.get("default_slot") == dst:
+                registry["default_slot"] = src
+            return {
+                "swapped": True,
+                "old_slot": src,
+                "slot": dst,
+                "entry": src_entry,
+                "other_entry": dst_entry,
+            }
+        del slots[src]
+        slots[dst] = src_entry
+        if registry.get("default_slot") == src:
+            registry["default_slot"] = dst
+        return {
+            "swapped": False,
+            "old_slot": src,
+            "slot": dst,
+            "entry": src_entry,
+        }
+
+    return store.update(_mutate)

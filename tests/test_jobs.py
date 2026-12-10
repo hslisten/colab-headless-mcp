@@ -122,6 +122,11 @@ def test_get_job_status_logs_and_list_are_non_blocking_rest(monkeypatch):
     listed = jobs.list_jobs(FakeClient(), "runtimes/r1")  # type: ignore[arg-type]
     assert len(listed["jobs"]) == 1
     assert listed["jobs"][0]["job_id"] == "j1"
+    assert "log_tail_lines" not in listed["jobs"][0]
+
+    listed_with_tail = jobs.list_jobs(FakeClient(), "runtimes/r1", tail_lines=2)  # type: ignore[arg-type]
+    assert listed_with_tail["jobs"][0]["log_tail_lines"] == ["epoch 1 ok"]
+    assert listed_with_tail["jobs"][0]["log_bytes"] == 12
 
     # Incremental log reading with offset uses read_remote_range.
     monkeypatch.setattr(

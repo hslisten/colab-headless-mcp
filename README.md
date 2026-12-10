@@ -36,7 +36,7 @@ colab-headless-mcp job start --slot train --job-id run-01 \
   --delete-runtime-on-exit
 ```
 
-Non-blocking `colab_job(action="status")` snapshot while training runs:
+Non-blocking `job(action="status")` snapshot while training runs:
 
 ```json
 {
@@ -125,19 +125,21 @@ MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Goo
 
 ## MCP Tools (11)
 
+*(Exposed without a redundant `colab_` prefix so MCP hosts render clean names like `colab:exec` / `colab_job`; legacy `colab_*` names remain accepted as aliases on `tools/call`.)*
+
 | Tool | Role |
 |---|---|
-| `colab_status` | Subscription tier, eligible hardware specs, sanitized active runtimes, and slot/keepalive/refresh state |
-| `colab_ensure_runtime` | Provision/reuse a named slot with priority fallback, `wait_timeout_seconds` polling, and bounded `keepalive_minutes` |
-| `colab_exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or shell `command` with 240 s auto-continuing windows |
-| `colab_job` | Detached Python/shell jobs (`start` with `post_command` & `delete_runtime_on_exit`, `status` + telemetry, `logs`, `list` / `all_slots`, `kill`) |
-| `colab_inspect` | Non-blocking Jupyter REST inspection & rescue (`kernel`, `ls`, `tail`/`offset`, `interrupt`, `restart`) |
-| `colab_upload` | Chunked file upload, concurrent recursive directory upload, or single-shot `.tar.gz` sync (`pack=true`) |
-| `colab_download` | Atomic streaming file download or concurrent recursive directory download |
-| `colab_bootstrap_drive` | *(Optional; uses local `rclone`)* Install SHA256-verified `rclone` and auto-refresh RAM-only `/dev/shm` Drive tokens |
-| `colab_inject_secret` | Inject an operator-allowlisted local secret (`0600` file or env var) into Colab kernel RAM |
-| `colab_list` | Fast runtime/slot inventory with stale detection and optional `prune_stale=true` |
-| `colab_delete` | Destroy a runtime immediately and stop all background keepalive/refresh/job watchers |
+| `status` | Subscription tier, eligible hardware specs, sanitized active runtimes, and slot/keepalive/refresh state |
+| `ensure_runtime` | Provision/reuse a named slot with priority fallback, `wait_timeout_seconds` polling, bounded `keepalive_minutes`, or `rename_to` / `swap` |
+| `exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or shell `command` with 240 s auto-continuing windows |
+| `job` | Detached Python/shell jobs (`start` with `post_command` & `delete_runtime_on`, `status` + telemetry, `logs`, concurrent `list` / `all_slots` + `tail_lines`, `kill` with `keep_runtime=true`, `watch`) |
+| `inspect` | Non-blocking Jupyter REST inspection & rescue (`kernel`, `ls`, `tail`/`offset`, `interrupt`, `restart`) |
+| `upload` | Chunked file upload, concurrent recursive directory upload, or single-shot `.tar.gz` sync (`pack=true`) |
+| `download` | Atomic streaming file download or concurrent recursive directory download |
+| `bootstrap_drive` | *(Optional; uses local `rclone`)* Install SHA256-verified `rclone` and auto-refresh RAM-only `/dev/shm` Drive tokens |
+| `inject_secret` | Inject an operator-allowlisted local secret (`0600` file or env var) into Colab kernel RAM |
+| `list` | Fast runtime/slot inventory with stale detection and optional `prune_stale=true` |
+| `delete` | Destroy a runtime immediately and stop all background keepalive/refresh/job watchers |
 
 ---
 
@@ -171,11 +173,13 @@ MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Goo
 ```bash
 colab-headless-mcp status
 colab-headless-mcp ensure --slot gpu --spec gpu_h100,gpu_a100_highmem --wait-timeout 300 --keepalive 120 --auto-delete-on-expire
+colab-headless-mcp ensure --slot gpu --rename-to train --swap
 colab-headless-mcp bootstrap-drive --slot gpu --remote gdrive --auto-refresh 45
 colab-headless-mcp exec --slot gpu --command "nvidia-smi"
-colab-headless-mcp job start --slot gpu --command "torchrun train.py" --post-command 'rclone copy "$COLAB_JOB_LOG" gdrive:runs/' --delete-runtime-on-exit
+colab-headless-mcp job start --slot gpu --command "torchrun train.py" --post-command 'rclone copy "$COLAB_JOB_LOG" gdrive:runs/' --delete-runtime-on on_finish
+colab-headless-mcp job watch --slot gpu --job-id <JOB_ID> --delete-runtime-on on_success
 colab-headless-mcp job status --slot gpu --job-id <JOB_ID>
-colab-headless-mcp job list --all-slots
+colab-headless-mcp job list --all-slots --tail-lines 3
 colab-headless-mcp upload --slot gpu --local ./src --remote /tmp/src --pack
 colab-headless-mcp download --slot gpu --remote /tmp/artifacts --local ./artifacts --recursive --concurrency 4
 colab-headless-mcp inspect kernel --slot gpu

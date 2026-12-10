@@ -78,6 +78,8 @@ class McpStdioServer:
             params = message.get("params") or {}
             tool_name = str(params.get("name", ""))
             tool_meta = self._tools.get(tool_name)
+            if tool_meta is None and tool_name.startswith("colab_"):
+                tool_meta = self._tools.get(tool_name[len("colab_") :])
             if tool_meta is None:
                 return {
                     "jsonrpc": "2.0",

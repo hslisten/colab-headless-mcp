@@ -41,7 +41,9 @@ def test_mint_ephemeral_rclone_token_strips_refresh_token_and_preserves_shared_d
         "expiry": "2026-12-06T16:00:00Z",
     }
     conf.write_text(
-        f"[gdrive]\ntype = drive\nscope = drive\nclient_secret = top_secret\n"
+        "[gdrive]\ntype = drive\nscope = drive\n"
+        "client_id = custom-client-id.apps.googleusercontent.com\n"
+        "client_secret = top_secret\n"
         f"team_drive = 0ASharedDriveID\nroot_folder_id = 1FolderID\n"
         f"token = {json.dumps(token_obj)}\n",
         encoding="utf-8",
@@ -52,6 +54,7 @@ def test_mint_ephemeral_rclone_token_strips_refresh_token_and_preserves_shared_d
     parsed = json.loads(cfg.sanitized_token)
 
     assert cfg.scope == "drive"
+    assert cfg.client_id == "custom-client-id.apps.googleusercontent.com"
     assert cfg.raw_access_token == "ya29.short_lived_only_1234567890"
     assert cfg.team_drive == "0ASharedDriveID"
     assert cfg.root_folder_id == "1FolderID"
@@ -83,6 +86,7 @@ def test_bootstrap_code_is_valid_python_with_versioned_sha256_and_shm_ram_config
         "my-drive",
         '{"access_token":"tok"}',
         "drive",
+        client_id="my-app.apps.googleusercontent.com",
         team_drive="0ASharedDriveID",
         root_folder_id="1FolderID",
     )
@@ -93,6 +97,9 @@ def test_bootstrap_code_is_valid_python_with_versioned_sha256_and_shm_ram_config
     assert drive.EPHEMERAL_SHM_RCLONE_CONF in code
     assert "0o600" in code
     assert "RCLONE_CONFIG_MY_DRIVE_TOKEN" in code
+    assert "RCLONE_CONFIG_MY_DRIVE_CLIENT_ID" in code
+    assert "my-app.apps.googleusercontent.com" in code
+    assert "client_secret" not in code
     assert "RCLONE_CONFIG_MY_DRIVE_TEAM_DRIVE" in code
     assert "RCLONE_CONFIG_MY_DRIVE_ROOT_FOLDER_ID" in code
     assert "rclone" in code and "'about'" in code
