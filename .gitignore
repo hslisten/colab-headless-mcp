@@ -14,9 +14,9 @@ uv.lock
 # Local secrets & OAuth credentials (never commit)
 client_secret*.json
 colab_oauth.json
+drive_token.json
 colab_runtime_state.json
 colab_runtime_state.lock
-rclone.conf
 .env
 .env.*
 

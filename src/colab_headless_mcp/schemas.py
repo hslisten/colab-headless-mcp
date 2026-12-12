@@ -440,29 +440,28 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             },
             "handler": service.handle_download,
         },
-        "bootstrap_drive": {
-            "title": "Install SHA256-verified rclone on Colab with ephemeral Drive access",
+        "connect_drive": {
+            "title": "Stage ephemeral Google Drive token and deploy colab_drive REST helper",
             "description": (
-                "Install rclone inside the Colab runtime and write ONLY a short-lived (~1h) "
-                "OAuth access_token minted from local rclone into RAM-only /dev/shm (0600). "
-                "Automatically force-mints a fresh ~60m token when remaining TTL is below "
-                "min_ttl_seconds (default: 2400s). Set auto_refresh_minutes (e.g. 45) to keep "
-                "multi-hour detached jobs authenticated automatically. No refresh_token ever "
-                "leaves localhost."
+                "Mint a short-lived (~1 h) Google Drive OAuth access_token locally via native "
+                "OAuth 2.0 (refresh_token and client_secret never leave localhost), write it "
+                "atomically to RAM-only /dev/shm/.colab_drive_token.json (mode 0600), and "
+                "deploy the zero-extra-dependency `colab_drive` Google Drive v3 REST module "
+                "into Colab site-packages (with gentle 25 MiB/s throttling, .part atomic "
+                "downloads, 16 MiB resumable uploads, and automatic 401 token re-reads). "
+                "Automatically refreshes locally when remaining TTL is below min_ttl_seconds "
+                "(default: 2400 s). Set auto_refresh_minutes (e.g. 45) to keep multi-hour "
+                "detached jobs authenticated continuously."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "remote": {
-                        "type": "string",
-                        "description": "Local rclone remote name (default: gdrive)",
-                    },
                     "min_ttl_seconds": {
                         "type": "integer",
                         "minimum": 0,
                         "description": (
-                            "Minimum remaining token lifetime in seconds before forcing a "
-                            "fresh OAuth mint locally (default: 2400)"
+                            "Minimum remaining token lifetime in seconds before refreshing "
+                            "via OAuth locally (default: 2400)"
                         ),
                     },
                     "force_refresh": {
@@ -475,8 +474,8 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                     "verify_quota": {
                         "type": "boolean",
                         "description": (
-                            "Run remote `rclone about` on Colab to verify Drive quota "
-                            "(default: true; set false for fast ~2s mid-job hot-refresh)"
+                            "Call GET /drive/v3/about?fields=storageQuota on Colab to verify "
+                            "Drive access (default: true; set false for fast mid-job hot-refresh)"
                         ),
                     },
                     "auto_refresh_minutes": {
@@ -496,7 +495,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                     "slot": {"type": "string", "description": "Optional named machine slot"},
                 },
             },
-            "handler": service.handle_bootstrap_drive,
+            "handler": service.handle_connect_drive,
         },
         "inject_secret": {
             "title": "Inject an operator-allowlisted secret into Colab session RAM",

@@ -15,13 +15,30 @@ Headless Colab runtimes provisioned through MCP do not use interactive browser `
    - Provision `cpu_highmem` (or `cpu_best`) for CPU-bound ETL, builds, and single-threaded data processing — never tie up a paid GPU runtime for CPU-only replay/preprocessing.
    - Provision `gpu_best` or an explicit minimum-spec priority list (e.g. `gpu_h100,gpu_a100_highmem,gpu_a100`) strictly for GPU training/inference. Pass `wait_timeout_seconds` (up to `600` s) + `retry_interval_seconds` to keep polling until an acceptable spec has capacity without downgrading below your floor.
    - For multi-step interactive sessions or idle gaps between phases, set bounded `keepalive_minutes` (up to `720` min; optionally `auto_delete_on_expire=true` to cap spend) on `ensure_runtime` — the background keepalive skips busy kernels automatically and cancels on `delete`. Use `ensure_runtime(slot=..., rename_to=..., swap=true)` to remap or swap slot names cleanly after fallback allocation without restarting VMs.
-2. **Stage input data (direct transfer vs optional Drive staging)**:
-   - **Local code & datasets** (no `rclone` needed): use `upload` / `download` (`recursive=true` uses bounded concurrent REST transfers with `concurrency=4`; pass `pack=true` on `upload` for single-shot `.tar.gz` repo sync in ~2–3 s when the kernel is idle).
-   - **Large Google Drive datasets** *(optional; requires local `rclone` configured with a Drive remote)*: call `bootstrap_drive` to install SHA256-verified `rclone` on Colab and write a guaranteed-fresh (~1 h) `access_token` (plus non-secret custom `client_id` if configured locally) into RAM-only `/dev/shm/.colab_rclone_ephemeral.conf` (`0600`, zero `refresh_token` or `client_secret`), then pull consolidated archives or parallel slices (`rclone copy --transfers 16`) from Drive into `/tmp/work`.
-   - For multi-hour Drive jobs (>50 min), pass `auto_refresh_minutes=45` to `bootstrap_drive` so the local MCP server automatically force-mints fresh ~60 m tokens and hot-writes `/dev/shm` every 45 minutes without restarting detached jobs (or re-call `bootstrap_drive(verify_quota=false)` for a ~2 s manual hot-refresh).
+2. **Stage input data (direct transfer vs native Google Drive v3 REST API)**:
+   - **Local code & datasets**: use `upload` / `download` (`recursive=true` uses bounded concurrent REST transfers with `concurrency=4`; pass `pack=true` on `upload` for single-shot `.tar.gz` repo sync in ~2–3 s when the kernel is idle).
+   - **Large Google Drive datasets** *(two-step native workflow — requires one-time local `colab-headless-mcp auth-drive`)*:
+     1. Call `connect_drive(slot=..., auto_refresh_minutes=45)` to mint a guaranteed-fresh (~1 h) `access_token` locally, write it atomically into RAM-only `/dev/shm/.colab_drive_token.json` (`0600`, zero `refresh_token` or `client_secret`), and deploy the pure-Python `colab_drive` module into Colab's `site-packages`.
+     2. Inside Colab Python scripts (or shell `python -m colab_drive ...`), pull datasets from Drive into `/tmp/work` using **`import colab_drive`**:
+        ```python
+        import colab_drive
+
+        colab_drive.download_dir(
+            "datasets/train",
+            "/tmp/work/train",
+            suffix=".parquet",
+            max_mb_s=25.0,
+            workers=1,
+            skip_existing=True,
+        )
+        ```
+   - **Anti-abuse & reliability best practices**:
+     - Keep default gentle single-stream throttling (`max_mb_s=25.0`, `workers=1`) rather than aggressive multi-stream bursts to avoid triggering Colab network throttling or VM reclamation.
+     - `colab_drive.download` writes to `.part` temporary files, verifies `Content-Length` and Drive metadata size, and atomically renames on completion; re-running `download_dir(..., skip_existing=True)` resumes cleanly without re-fetching intact files.
+     - For multi-hour Drive jobs (>50 min), keep `auto_refresh_minutes=45` active so the local MCP server refreshes `/dev/shm/.colab_drive_token.json` every 45 minutes — `colab_drive` dynamically re-reads the token file on every request and retries `401`/`429`/`5xx` with exponential backoff seamlessly (or call `connect_drive(verify_quota=false)` for a fast manual hot-refresh).
 3. **Compute on NVMe `/tmp` & sync outputs**:
    - Run training or ETL strictly against `/tmp/work` on local NVMe.
-   - Push output artifacts back to Drive via `rclone copy` (or a `job` `post_command` hook), or pull files/directories locally with `download(recursive=true)`.
+   - Push output artifacts back to Drive via `colab_drive.upload("/tmp/work/ckpt.pt", "runs/exp01")` (official 16 MiB `uploadType=resumable` chunked upload, auto-overwriting same-name files) or via a `job` `post_command` hook (`python -m colab_drive upload "$COLAB_JOB_LOG" runs/exp01`), or pull files/directories locally with `download(recursive=true)`.
 
 ## 2. Short Interactive Steps vs Autonomous Detached Jobs
 
@@ -29,7 +46,7 @@ Headless Colab runtimes provisioned through MCP do not use interactive browser `
 - **Long or overnight jobs (> 5–10 min)**: prefer **`job(action="start", ...)`** over a blocking `exec`:
   - Accepts `code`, local `path` (+ `args`), or shell/argv `command` (+ `workdir`).
   - Runs in a detached process group with unbuffered live logs at `/tmp/colab-jobs/<job_id>/output.log`, atomic `meta.json`, and **live non-blocking telemetry** (`cpu_load_1m`, RAM, `/tmp` free disk, and `nvidia-smi` GPU utilization/VRAM/temperature) updated every 15 s.
-  - Use `post_command` to sync logs/checkpoints back to Drive even if the main command fails (`COLAB_JOB_ID`, `COLAB_JOB_EXIT_CODE`, `COLAB_JOB_DIR`, `COLAB_JOB_LOG` are injected automatically) before terminal status is recorded.
+  - Use `post_command` to sync logs/checkpoints back to Drive via `python -m colab_drive upload ...` even if the main command fails (`COLAB_JOB_ID`, `COLAB_JOB_EXIT_CODE`, `COLAB_JOB_DIR`, `COLAB_JOB_LOG` are injected automatically) before terminal status is recorded.
   - Set `delete_runtime_on="on_finish"` (or `delete_runtime_on_exit=true`) for unattended/overnight GPU jobs so the VM is destroyed automatically on natural completion (`succeeded`/`failed`) while staying alive on manual `kill` (`keep_runtime=true` by default) so `/tmp` caches can be reused for hot restarts; use `job(action="watch", ...)` to adjust the policy mid-run.
   - Use `job(action="list", all_slots=true, tail_lines=3)` to inspect every active slot's GPU/RAM telemetry, kernel state, lifecycle policies, and recent log lines concurrently in one call.
 
@@ -43,6 +60,6 @@ Headless Colab runtimes provisioned through MCP do not use interactive browser `
 
 ## 4. Secret Isolation & Compute-Unit Hygiene
 
-- Never embed API keys, OAuth refresh tokens, or `rclone.conf` inside `exec` or `job` payloads.
-- Use `bootstrap_drive` for Drive access and `inject_secret` for operator-allowlisted API keys.
+- Never embed API keys, OAuth `refresh_token`s, `client_secret`s, or `drive_token.json` inside `exec` or `job` payloads.
+- Use `connect_drive` for ephemeral RAM-only Drive access and `inject_secret` for operator-allowlisted API keys.
 - Check `status` / `list` (`uptime_minutes`, `kernel_state`, `keepalive`, `drive_auto_refresh`) and **always** call `delete` (or `delete_runtime_on="on_finish"` / `auto_delete_on_expire=true`) and confirm `0` active runtimes via `list` as soon as work is done.

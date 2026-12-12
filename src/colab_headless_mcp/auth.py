@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import datetime as dt
 import hashlib
 import http.server
 import json
@@ -19,7 +20,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from colab_headless_mcp.config import Settings, redact_secrets, setup_guide
+from colab_headless_mcp.config import Settings, drive_setup_guide, redact_secrets, setup_guide
 
 OAUTH_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/colaboratory",
@@ -27,6 +28,7 @@ OAUTH_SCOPES: tuple[str, ...] = (
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
 )
+DRIVE_OAUTH_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/drive",)
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 
@@ -71,6 +73,23 @@ def load_client_config(secret_path: Path) -> tuple[str, str, str]:
     return client_id, client_secret, project_id
 
 
+def load_saved_client_pair(cred_path: Path) -> tuple[str, str] | None:
+    """Return `(client_id, client_secret)` from an existing authorized_user JSON file, or None."""
+    if not cred_path.is_file():
+        return None
+    try:
+        raw = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    client_id = str(raw.get("client_id", "")).strip()
+    client_secret = str(raw.get("client_secret", "")).strip()
+    if client_id and client_secret:
+        return client_id, client_secret
+    return None
+
+
 def pkce_pair() -> tuple[str, str]:
     """Generate an RFC 7636 S256 `(code_verifier, code_challenge)` pair."""
     verifier = secrets.token_urlsafe(64)
@@ -112,6 +131,45 @@ def exchange_authorization_code(
             extra_secrets=(client_secret,),
         )
         raise RuntimeError(f"OAuth code exchange failed (HTTP {exc.code}): {detail}") from exc
+
+
+def refresh_oauth_access_token(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[str, int]:
+    """Exchange a local `refresh_token` for a fresh short-lived `(access_token, expires_in)`."""
+    form = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        TOKEN_URL,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = redact_secrets(
+            exc.read().decode("utf-8", errors="replace")[:240],
+            extra_secrets=(client_secret, refresh_token),
+        )
+        raise RuntimeError(f"OAuth token refresh failed (HTTP {exc.code}): {detail}") from exc
+
+    token = str(token_data.get("access_token", "")).strip()
+    expires_in = int(token_data.get("expires_in", 3600))
+    if not token:
+        raise RuntimeError("OAuth token refresh returned empty access_token")
+    return token, expires_in
 
 
 class TokenManager:
@@ -169,37 +227,7 @@ class TokenManager:
                     "  colab-headless-mcp auth --set-project <GCP_PROJECT_ID>"
                 )
 
-            form = urllib.parse.urlencode(
-                {
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                TOKEN_URL,
-                data=form,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    token_data = json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                detail = redact_secrets(
-                    exc.read().decode("utf-8", errors="replace")[:240],
-                    extra_secrets=(client_secret, refresh_token),
-                )
-                raise RuntimeError(
-                    f"OAuth token refresh failed (HTTP {exc.code}): {detail}"
-                ) from exc
-
-            token = str(token_data.get("access_token", "")).strip()
-            expires_in = int(token_data.get("expires_in", 3600))
-            if not token:
-                raise RuntimeError("OAuth token refresh returned empty access_token")
-
+            token, expires_in = refresh_oauth_access_token(client_id, client_secret, refresh_token)
             self._access_token = token
             self._expires_at = now + max(60, expires_in - 300)
             self._quota_project = quota_project
@@ -264,21 +292,16 @@ def wait_for_oauth_callback(
     return ready_event.is_set()
 
 
-def run_pkce_login(
-    secret_path: Path,
-    project_id: str | None = None,
+def _run_pkce_oauth_flow(
+    client_id: str,
+    client_secret: str,
+    scopes: tuple[str, ...],
     *,
     manual: bool = False,
-    settings: Settings | None = None,
     timeout_s: float = 300.0,
-) -> Path:
-    """Run interactive OAuth 2.0 PKCE consent flow and save 0600 credentials."""
-    resolved = Settings.from_env() if settings is None else settings
-    client_id, client_secret, detected_project = load_client_config(secret_path)
-    quota_project = (project_id or detected_project).strip()
-    if not quota_project:
-        raise ValueError("Quota project ID is required: pass --project <GCP_PROJECT_ID>")
-
+    label: str = "Google Colab MCP",
+) -> dict[str, Any]:
+    """Run an interactive Google OAuth 2.0 PKCE browser consent flow and return token JSON."""
     verifier, challenge = pkce_pair()
     state_nonce = secrets.token_urlsafe(24)
     server, ready_event, captured = capture_oauth_callback(timeout_s=timeout_s)
@@ -290,7 +313,7 @@ def run_pkce_login(
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": " ".join(OAUTH_SCOPES),
+            "scope": " ".join(scopes),
             "access_type": "offline",
             "prompt": "consent",
             "code_challenge": challenge,
@@ -300,7 +323,7 @@ def run_pkce_login(
     )
     auth_url = f"{AUTH_URL}?{auth_query}"
 
-    print("\nOpen this URL in your browser to authorize Google Colab MCP:\n")
+    print(f"\nOpen this URL in your browser to authorize {label}:\n")
     print(f"  {auth_url}\n", flush=True)
 
     try:
@@ -338,7 +361,32 @@ def run_pkce_login(
     if not code:
         raise RuntimeError("No authorization code received")
 
-    token_resp = exchange_authorization_code(code, client_id, client_secret, redirect_uri, verifier)
+    return exchange_authorization_code(code, client_id, client_secret, redirect_uri, verifier)
+
+
+def run_pkce_login(
+    secret_path: Path,
+    project_id: str | None = None,
+    *,
+    manual: bool = False,
+    settings: Settings | None = None,
+    timeout_s: float = 300.0,
+) -> Path:
+    """Run interactive OAuth 2.0 PKCE consent flow for Colab and save 0600 credentials."""
+    resolved = Settings.from_env() if settings is None else settings
+    client_id, client_secret, detected_project = load_client_config(secret_path)
+    quota_project = (project_id or detected_project).strip()
+    if not quota_project:
+        raise ValueError("Quota project ID is required: pass --project <GCP_PROJECT_ID>")
+
+    token_resp = _run_pkce_oauth_flow(
+        client_id,
+        client_secret,
+        OAUTH_SCOPES,
+        manual=manual,
+        timeout_s=timeout_s,
+        label="Google Colab MCP",
+    )
     refresh_token = str(token_resp.get("refresh_token", "")).strip()
     if not refresh_token:
         raise RuntimeError(
@@ -359,6 +407,76 @@ def run_pkce_login(
         file=sys.stderr,
     )
     return resolved.oauth_file
+
+
+def run_drive_pkce_login(
+    secret_path: Path | None = None,
+    *,
+    manual: bool = False,
+    settings: Settings | None = None,
+    timeout_s: float = 300.0,
+    now: dt.datetime | None = None,
+) -> Path:
+    """Run interactive OAuth 2.0 PKCE consent flow for Google Drive and save 0600 credentials.
+
+    When `secret_path` is omitted, automatically reuses `client_id` and `client_secret` from
+    `colab_oauth.json` (or an existing `drive_token.json`).
+    """
+    resolved = Settings.from_env() if settings is None else settings
+    if secret_path is not None:
+        client_id, client_secret, _ = load_client_config(secret_path)
+    else:
+        pair = load_saved_client_pair(resolved.oauth_file) or load_saved_client_pair(
+            resolved.drive_token_file
+        )
+        if pair is None:
+            raise ColabSetupError(
+                "No OAuth client_id/client_secret found. Pass --client-secret <path> or run "
+                "`colab-headless-mcp auth` first.\n\n"
+                f"{drive_setup_guide(resolved.drive_token_file)}"
+            )
+        client_id, client_secret = pair
+
+    token_resp = _run_pkce_oauth_flow(
+        client_id,
+        client_secret,
+        DRIVE_OAUTH_SCOPES,
+        manual=manual,
+        timeout_s=timeout_s,
+        label="Google Drive (colab-headless-mcp)",
+    )
+    refresh_token = str(token_resp.get("refresh_token", "")).strip()
+    if not refresh_token:
+        raise RuntimeError(
+            "OAuth response did not include a refresh_token; re-run and approve consent"
+        )
+
+    access_token = str(token_resp.get("access_token", "")).strip()
+    expires_in = int(token_resp.get("expires_in", 3600))
+    ref_now = dt.datetime.now(dt.timezone.utc) if now is None else now.astimezone(dt.timezone.utc)
+    expiry = (
+        (ref_now + dt.timedelta(seconds=max(0, expires_in)))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    saved: dict[str, Any] = {
+        "type": "authorized_user",
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "scope": " ".join(DRIVE_OAUTH_SCOPES),
+    }
+    if access_token:
+        saved["access_token"] = access_token
+        saved["expiry"] = expiry
+    write_private_json(resolved.drive_token_file, saved)
+    print(
+        f"Saved Google Drive OAuth credentials to {resolved.drive_token_file} (mode 0600).",
+        file=sys.stderr,
+    )
+    return resolved.drive_token_file
 
 
 def set_project_only(project_id: str, *, settings: Settings | None = None) -> Path:

@@ -2,6 +2,16 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added
+- **Native Google Drive OAuth 2.0 PKCE (`auth-drive`)**: new CLI command `colab-headless-mcp auth-drive` performs browser PKCE authorization for `https://www.googleapis.com/auth/drive` (automatically reusing `client_id`/`client_secret` from `colab_oauth.json` when `--client-secret` is omitted) and saves credentials locally with mode `0600` at `~/.config/colab-headless-mcp/drive_token.json`.
+- **Native Google Drive v3 REST staging (`connect_drive` & `colab_drive`)**: `connect_drive` (CLI `connect-drive`) refreshes short-lived ~1 h access tokens locally via pure-stdlib HTTPS (`https://oauth2.googleapis.com/token`), writes only `/dev/shm/.colab_drive_token.json` (`0600`) on Colab with optional `auto_refresh_minutes` background hot-refresh, verifies quota via `GET /drive/v3/about?fields=storageQuota`, and automatically deploys the lightweight pure-Python `colab_drive` module to Colab's `site-packages`.
+- **Production-grade `colab_drive` Python API & CLI**: provides `about()`, `ls()`, `exists()`, `mkdir()`, `download()`, `download_dir()`, and `upload()` plus `python -m colab_drive ...` for `job` `post_command` hooks — featuring gentle `25 MiB/s` single-stream rate limiting by default, `.part` atomic downloads with `Content-Length`/size verification, 16 MiB `uploadType=resumable` chunked uploads (create or overwrite), and automatic `401`/`429`/`5xx` exponential backoff with live token file re-reads.
+
+### Changed / Removed
+- **Complete removal of `rclone` runtime dependencies (breaking)**: removed `bootstrap_drive` / `bootstrap-drive`, `RCLONE_CONFIG`, local `rclone.conf` resolution, remote `rclone` binary installation, and `/dev/shm/.colab_rclone_ephemeral.conf` in favor of native Google OAuth 2.0 + Google Drive v3 REST (`auth-drive`, `connect_drive`, `colab_drive`).
+
 ## [0.5.0] - 2026-12-10
 
 ### Added

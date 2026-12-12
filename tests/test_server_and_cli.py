@@ -167,7 +167,7 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
         "inspect",
         "upload",
         "download",
-        "bootstrap_drive",
+        "connect_drive",
         "inject_secret",
         "list",
         "delete",
@@ -185,7 +185,8 @@ def test_stdio_mcp_protocol_lifecycle_and_tool_schemas(tmp_path: Path):
     assert "delete_runtime_on" in tools["job"]["inputSchema"]["properties"]
     assert "keep_runtime" in tools["job"]["inputSchema"]["properties"]
     assert "tail_lines" in tools["job"]["inputSchema"]["properties"]
-    assert "auto_refresh_minutes" in tools["bootstrap_drive"]["inputSchema"]["properties"]
+    assert "auto_refresh_minutes" in tools["connect_drive"]["inputSchema"]["properties"]
+    assert "remote" not in tools["connect_drive"]["inputSchema"]["properties"]
 
     by_id = {r["id"]: r for r in responses if r.get("id") is not None}
     assert by_id[4]["result"]["structuredContent"]["subscription"] == {"tier": "PRO_PLUS"}
@@ -386,24 +387,21 @@ def test_inspect_job_and_busy_drive_fast_fail(tmp_path: Path, monkeypatch, capsy
     ins = service.handle_inspect({"action": "kernel", "slot": "s1"})
     assert ins["kernels"][0]["execution_state"] == "busy"
 
-    # Bootstrap drive must fail fast instead of hanging when the main kernel is busy.
+    # Connect drive must fail fast instead of hanging when the main kernel is busy.
     from colab_headless_mcp import drive
 
     monkeypatch.setattr(
         drive,
-        "mint_ephemeral_rclone_token",
-        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
-            remote=remote,
-            sanitized_token='{"access_token":"t"}',
-            scope="drive",
-            raw_access_token="t",
-            expiry="2026-12-08T13:00:00Z",
+        "mint_ephemeral_drive_token",
+        lambda token_file, **_kw: drive.EphemeralDriveToken(
+            access_token="t",
+            expiry="2026-12-12T13:00:00Z",
             ttl_seconds=3600,
             refreshed=True,
         ),
     )
     with pytest.raises(RuntimeError, match="currently busy"):
-        service.handle_bootstrap_drive({"slot": "s1", "remote": "gdrive"})
+        service.handle_connect_drive({"slot": "s1"})
 
     # Switch mock kernel to idle and verify colab_job + CLI inspect/job dispatch.
     monkeypatch.setattr(
@@ -572,7 +570,7 @@ def test_cli_inspect_interrupt_restart_and_offset_logs(tmp_path: Path, monkeypat
     assert out_logs["next_offset"] == 24
 
 
-def test_bootstrap_drive_exposes_ttl_metadata_and_fast_verify_quota_false(
+def test_connect_drive_exposes_ttl_metadata_and_fast_verify_quota_false(
     tmp_path: Path, monkeypatch, capsys
 ):
     from colab_headless_mcp import drive
@@ -587,24 +585,20 @@ def test_bootstrap_drive_exposes_ttl_metadata_and_fast_verify_quota_false(
 
     seen_kwargs: list[dict[str, Any]] = []
 
-    def fake_mint(remote, conf, **kw):
+    def fake_mint(token_file, **kw):
         seen_kwargs.append(dict(kw))
-        return drive.EphemeralDriveConfig(
-            remote=remote,
-            sanitized_token='{"access_token":"tok_fresh"}',
-            scope="drive",
-            raw_access_token="tok_fresh",
-            expiry="2026-12-08T20:00:00Z",
+        return drive.EphemeralDriveToken(
+            access_token="tok_fresh",
+            expiry="2026-12-12T20:00:00Z",
             ttl_seconds=3590,
             refreshed=True,
-            local_drive_quota="Total: 20 TiB\nFree: 17 TiB",
         )
 
-    monkeypatch.setattr(drive, "mint_ephemeral_rclone_token", fake_mint)
+    monkeypatch.setattr(drive, "mint_ephemeral_drive_token", fake_mint)
     assert (
         cli.main(
             [
-                "bootstrap-drive",
+                "connect-drive",
                 "--slot",
                 "dl",
                 "--min-ttl",
@@ -618,14 +612,16 @@ def test_bootstrap_drive_exposes_ttl_metadata_and_fast_verify_quota_false(
     )
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
-    assert out["token_expiry"] == "2026-12-08T20:00:00Z"
+    assert out["token_path"] == drive.EPHEMERAL_SHM_DRIVE_TOKEN
+    assert out["client_module"] == "colab_drive"
+    assert out["token_expiry"] == "2026-12-12T20:00:00Z"
     assert out["ttl_seconds"] == 3590
     assert out["token_refreshed"] is True
     assert out["verified_remote_quota"] is False
-    assert out["drive_quota"] == "Total: 20 TiB\nFree: 17 TiB"
     assert seen_kwargs == [{"min_ttl_seconds": 3000, "force_refresh": True}]
     exec_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
-    assert "'about'" not in exec_code
+    assert "_colab_drive.about()" not in exec_code
+    assert "_deploy_colab_drive" in exec_code
 
 
 def test_per_slot_lock_prevents_duplicate_vm_creation_on_concurrent_ensure(tmp_path: Path):
@@ -764,22 +760,26 @@ def test_upload_packed_tarball_and_drive_auto_refresh(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(
         drive,
-        "mint_ephemeral_rclone_token",
-        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
-            remote=remote,
-            sanitized_token='{"access_token":"tok"}',
-            scope="drive",
-            raw_access_token="tok",
-            expiry="2026-12-09T18:00:00Z",
+        "mint_ephemeral_drive_token",
+        lambda token_file, **_kw: drive.EphemeralDriveToken(
+            access_token="tok",
+            expiry="2026-12-12T18:00:00Z",
             ttl_seconds=3600,
             refreshed=True,
         ),
     )
-    drv = service.handle_bootstrap_drive(
-        {"slot": "w1", "remote": "gdrive", "verify_quota": False, "auto_refresh_minutes": 45}
+    drv = service.handle_connect_drive(
+        {"slot": "w1", "verify_quota": False, "auto_refresh_minutes": 45}
     )
     assert drv["auto_refresh"]["enabled"] is True
     assert service.lifecycle.describe_slot("w1")["drive_auto_refresh"]["every_minutes"] == 45
+
+    # Verify background hot-refresh updates token without re-deploying colab_drive or about().
+    ref_res = service._background_drive_refresh("w1", drv["runtime"], drv["session"], 2400)
+    assert ref_res["token_expiry"] == "2026-12-12T18:00:00Z"
+    last_code = [args["code"] for name, args in client.calls if name == "execute_code"][-1]
+    assert "_deploy_colab_drive" not in last_code
+    assert "_colab_drive.about()" not in last_code
     service.close()
 
 
@@ -907,16 +907,13 @@ def test_cli_v04_flags_end_to_end(tmp_path: Path, monkeypatch, capsys):
     assert seen_dl == [6]
     capsys.readouterr()
 
-    # bootstrap-drive --auto-refresh
+    # connect-drive --auto-refresh & auth-drive CLI dispatch
     monkeypatch.setattr(
         drive,
-        "mint_ephemeral_rclone_token",
-        lambda remote, conf, **_kw: drive.EphemeralDriveConfig(
-            remote=remote,
-            sanitized_token='{"access_token":"tok"}',
-            scope="drive",
-            raw_access_token="tok",
-            expiry="2026-12-09T19:00:00Z",
+        "mint_ephemeral_drive_token",
+        lambda token_file, **_kw: drive.EphemeralDriveToken(
+            access_token="tok",
+            expiry="2026-12-12T19:00:00Z",
             ttl_seconds=3600,
             refreshed=True,
         ),
@@ -924,7 +921,7 @@ def test_cli_v04_flags_end_to_end(tmp_path: Path, monkeypatch, capsys):
     assert (
         cli.main(
             [
-                "bootstrap-drive",
+                "connect-drive",
                 "--slot",
                 "c1",
                 "--no-verify-quota",
@@ -937,6 +934,18 @@ def test_cli_v04_flags_end_to_end(tmp_path: Path, monkeypatch, capsys):
     )
     drv_out = json.loads(capsys.readouterr().out)
     assert drv_out["auto_refresh"]["auto_refresh_minutes"] == 40
+    assert drv_out["client_module"] == "colab_drive"
+
+    auth_drive_called: list[bool] = []
+    monkeypatch.setattr(
+        cli.auth,
+        "run_drive_pkce_login",
+        lambda secret_path, manual=False, settings=None: (
+            auth_drive_called.append(manual) or (tmp_path / "drive_token.json")
+        ),
+    )
+    assert cli.main(["auth-drive", "--manual"], service=service) == 0
+    assert auth_drive_called == [True]
     service.close()
 
 

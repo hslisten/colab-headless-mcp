@@ -65,7 +65,7 @@ _FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 def parse_rfc3339_utc(timestamp: str) -> dt.datetime | None:
-    """Parse an RFC3339/ISO-8601 timestamp (including Go 9-digit nanoseconds) into UTC datetime."""
+    """Parse an RFC3339/ISO-8601 timestamp (including 9-digit nanoseconds) into UTC datetime."""
     cleaned = timestamp.strip()
     if not cleaned:
         return None
@@ -92,16 +92,6 @@ def default_config_dir() -> Path:
     return Path.home() / ".config" / "colab-headless-mcp"
 
 
-def default_rclone_conf() -> Path:
-    override = os.environ.get("RCLONE_CONFIG", "").strip()
-    if override:
-        return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    if xdg:
-        return Path(xdg).expanduser() / "rclone" / "rclone.conf"
-    return Path.home() / ".config" / "rclone" / "rclone.conf"
-
-
 def default_gcloud_adc() -> Path:
     override = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if override:
@@ -116,10 +106,10 @@ class Settings:
     endpoint: str
     config_dir: Path
     oauth_file: Path
+    drive_token_file: Path
     state_file: Path
     state_lock_file: Path
     gcloud_adc_file: Path
-    rclone_conf_file: Path
 
     @classmethod
     def from_env(cls, *, config_dir: Path | None = None) -> Settings:
@@ -129,10 +119,10 @@ class Settings:
             endpoint=endpoint,
             config_dir=base,
             oauth_file=base / "colab_oauth.json",
+            drive_token_file=base / "drive_token.json",
             state_file=base / "colab_runtime_state.json",
             state_lock_file=base / "colab_runtime_state.lock",
             gcloud_adc_file=default_gcloud_adc(),
-            rclone_conf_file=default_rclone_conf(),
         )
 
 
@@ -196,4 +186,19 @@ def setup_guide(oauth_file: Path | None = None) -> str:
         f"Credentials are stored with mode 0600 at {target}.\n"
         "(Alternatively, if gcloud ADC already has colaboratory scope, run:\n"
         "   colab-headless-mcp auth --set-project <GCP_PROJECT_ID>)"
+    )
+
+
+def drive_setup_guide(drive_token_file: Path | None = None) -> str:
+    target = drive_token_file or (default_config_dir() / "drive_token.json")
+    return (
+        "Google Drive OAuth is not configured yet. Complete one-time setup:\n"
+        "1. In Google Cloud Console, enable 'Google Drive API' (drive.googleapis.com) "
+        "in your OAuth project.\n"
+        "2. Run:\n"
+        "   colab-headless-mcp auth-drive\n"
+        "   (Reuses client_id/client_secret from colab_oauth.json, or pass "
+        "--client-secret <path_to_client_secret.json>.)\n"
+        f"Credentials are stored locally with mode 0600 at {target}; "
+        "refresh_token and client_secret never leave your machine."
     )

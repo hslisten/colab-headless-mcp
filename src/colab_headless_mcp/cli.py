@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("serve", help="Run the JSON-RPC 2.0 stdio MCP server (default when no args)")
 
-    p_auth = sub.add_parser("auth", help="Configure Google OAuth 2.0 PKCE credentials")
+    p_auth = sub.add_parser("auth", help="Configure Google Colab OAuth 2.0 PKCE credentials")
     p_auth.add_argument("--client-secret", type=Path, help="Path to Desktop OAuth client JSON")
     p_auth.add_argument("--project", type=str, help="Google Cloud quota project ID")
     p_auth.add_argument(
@@ -41,6 +41,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Update quota_project_id on existing OAuth/ADC credentials",
     )
     p_auth.add_argument(
+        "--manual",
+        action="store_true",
+        help="Paste localhost redirect URL manually instead of waiting on a local callback",
+    )
+
+    p_auth_drv = sub.add_parser(
+        "auth-drive",
+        help="Authorize Google Drive OAuth 2.0 PKCE credentials locally (0600)",
+    )
+    p_auth_drv.add_argument(
+        "--client-secret",
+        type=Path,
+        default=None,
+        help=(
+            "Path to Desktop OAuth client JSON "
+            "(optional if colab_oauth.json already stores client_id/client_secret)"
+        ),
+    )
+    p_auth_drv.add_argument(
         "--manual",
         action="store_true",
         help="Paste localhost redirect URL manually instead of waiting on a local callback",
@@ -223,15 +242,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_job.add_argument("--force", action="store_true")
     p_job.add_argument("script_args", nargs="*")
 
-    p_drv = sub.add_parser("bootstrap-drive", help="Bootstrap ephemeral rclone Drive access")
+    p_drv = sub.add_parser(
+        "connect-drive",
+        help="Stage ephemeral Drive OAuth token in Colab RAM and deploy colab_drive helper",
+    )
     p_drv.add_argument("--slot", default=None)
     p_drv.add_argument("--spec", default="auto")
-    p_drv.add_argument("--remote", default="gdrive")
     p_drv.add_argument(
         "--min-ttl",
         type=int,
         default=None,
-        help="Minimum remaining token TTL in seconds before force-minting locally (default: 2400)",
+        help="Minimum remaining token TTL in seconds before refreshing locally (default: 2400)",
     )
     p_drv.add_argument(
         "--force-refresh",
@@ -241,7 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_drv.add_argument(
         "--no-verify-quota",
         action="store_true",
-        help="Skip remote `rclone about` verification on Colab for fast mid-job hot-refresh",
+        help="Skip remote Drive v3 /about quota verification on Colab for fast hot-refresh",
     )
     p_drv.add_argument(
         "--auto-refresh",
@@ -281,6 +302,14 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
         auth.run_pkce_login(
             args.client_secret.expanduser(),
             args.project,
+            manual=bool(args.manual),
+            settings=settings,
+        )
+        return 0
+
+    if args.command == "auth-drive":
+        auth.run_drive_pkce_login(
+            args.client_secret.expanduser() if args.client_secret else None,
             manual=bool(args.manual),
             settings=settings,
         )
@@ -387,11 +416,10 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
         if args.offset is not None:
             job_args["offset"] = args.offset
         out = svc.handle_job(job_args)
-    elif args.command == "bootstrap-drive":
+    elif args.command == "connect-drive":
         drv_args: dict[str, object] = {
             "slot": args.slot,
             "spec": args.spec,
-            "remote": args.remote,
             "force_refresh": bool(args.force_refresh),
             "verify_quota": not bool(args.no_verify_quota),
         }
@@ -399,7 +427,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             drv_args["min_ttl_seconds"] = args.min_ttl
         if args.auto_refresh is not None:
             drv_args["auto_refresh_minutes"] = args.auto_refresh
-        out = svc.handle_bootstrap_drive(drv_args)
+        out = svc.handle_connect_drive(drv_args)
     elif args.command == "inject-secret":
         out = svc.handle_inject_secret({"name": args.name, "slot": args.slot, "spec": args.spec})
     elif args.command == "delete":

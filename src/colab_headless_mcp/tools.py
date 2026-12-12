@@ -327,37 +327,31 @@ class ColabService:
         slot_key: str,
         runtime_name: str,
         session_name: str,
-        remote: str,
         min_ttl_seconds: int,
     ) -> dict[str, Any]:
-        cfg = drive.mint_ephemeral_rclone_token(
-            remote,
-            self.settings.rclone_conf_file,
+        tok = drive.mint_ephemeral_drive_token(
+            self.settings.drive_token_file,
             min_ttl_seconds=min_ttl_seconds,
             force_refresh=True,
         )
         with self._slot_lock(slot_key):
             if self._probe_kernel_state(runtime_name) == "busy":
                 raise RuntimeError("Kernel busy during Drive token refresh")
-            code = drive.build_drive_bootstrap_code(
-                cfg.remote,
-                cfg.sanitized_token,
-                cfg.scope,
-                client_id=cfg.client_id,
-                team_drive=cfg.team_drive,
-                root_folder_id=cfg.root_folder_id,
+            code = drive.build_drive_connect_code(
+                tok,
+                deploy_client=False,
                 verify_quota=False,
             )
             exec_res = self.execute_in_session(
                 session_name,
                 code,
                 max_continuations=1,
-                redact_values=(cfg.raw_access_token, cfg.sanitized_token),
+                redact_values=(tok.access_token, tok.ram_payload_json),
                 stream_timeout_s=60,
             )
         if not exec_res["ok"]:
             raise RuntimeError("Background Drive token hot-refresh failed")
-        return {"token_expiry": cfg.expiry, "ttl_seconds": cfg.ttl_seconds}
+        return {"token_expiry": tok.expiry, "ttl_seconds": tok.ttl_seconds}
 
     def _enrich_managed_state(
         self,
@@ -1290,8 +1284,7 @@ class ColabService:
                     slots_out[k] = v
         return {"ok": True, "all_slots": True, "slots": slots_out}
 
-    def handle_bootstrap_drive(self, args: dict[str, Any]) -> dict[str, Any]:
-        remote = drive.validate_remote_name(str(args.get("remote", "gdrive")) or "gdrive")
+    def handle_connect_drive(self, args: dict[str, Any]) -> dict[str, Any]:
         min_ttl_raw = args.get("min_ttl_seconds")
         min_ttl_seconds = (
             drive.DEFAULT_MIN_TOKEN_TTL_S if min_ttl_raw is None else max(0, int(min_ttl_raw))
@@ -1300,9 +1293,8 @@ class ColabService:
         verify_quota = bool(args.get("verify_quota", True))
         auto_refresh_raw = args.get("auto_refresh_minutes")
         auto_refresh_minutes = None if auto_refresh_raw is None else int(auto_refresh_raw)
-        cfg = drive.mint_ephemeral_rclone_token(
-            remote,
-            self.settings.rclone_conf_file,
+        tok = drive.mint_ephemeral_drive_token(
+            self.settings.drive_token_file,
             min_ttl_seconds=min_ttl_seconds,
             force_refresh=force_refresh,
         )
@@ -1318,42 +1310,38 @@ class ColabService:
             if self._probe_kernel_state(ensured["runtime"]) == "busy":
                 raise RuntimeError(
                     f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot "
-                    "inject Drive token into a blocked kernel. Use `colab_job` for long tasks "
+                    "inject Drive token into a blocked kernel. Use `job` for long tasks "
                     "so the main kernel stays idle for live token refreshes."
                 )
-            bootstrap_code = drive.build_drive_bootstrap_code(
-                cfg.remote,
-                cfg.sanitized_token,
-                cfg.scope,
-                client_id=cfg.client_id,
-                team_drive=cfg.team_drive,
-                root_folder_id=cfg.root_folder_id,
+            connect_code = drive.build_drive_connect_code(
+                tok,
+                deploy_client=True,
                 verify_quota=verify_quota,
             )
             exec_res = self.execute_in_session(
                 ensured["session"],
-                bootstrap_code,
+                connect_code,
                 max_continuations=1,
-                redact_values=(cfg.raw_access_token, cfg.sanitized_token),
+                redact_values=(tok.access_token, tok.ram_payload_json),
             )
         if not exec_res["ok"]:
             detail = redact_secrets(
                 str(exec_res["stderr"] or exec_res["error"] or "unknown error"),
-                (cfg.raw_access_token, cfg.sanitized_token),
+                (tok.access_token, tok.ram_payload_json),
             )
-            raise RuntimeError(f"Drive bootstrap failed in Colab: {detail}")
-        quota_text = exec_res["stdout"].strip() if verify_quota else cfg.local_drive_quota
+            raise RuntimeError(f"Drive connection failed in Colab: {detail}")
+        quota_text = exec_res["stdout"].strip() if verify_quota else ""
         out: dict[str, Any] = {
             "ok": True,
             "slot": ensured["slot"],
             "runtime": ensured["runtime"],
             "session": ensured["session"],
-            "remote": cfg.remote,
             "mode": "ephemeral_access_token_in_ram_only",
-            "rclone_config": drive.EPHEMERAL_SHM_RCLONE_CONF,
-            "token_expiry": cfg.expiry,
-            "ttl_seconds": cfg.ttl_seconds,
-            "token_refreshed": cfg.refreshed,
+            "token_path": drive.EPHEMERAL_SHM_DRIVE_TOKEN,
+            "client_module": drive.REMOTE_MODULE_NAME,
+            "token_expiry": tok.expiry,
+            "ttl_seconds": tok.ttl_seconds,
+            "token_refreshed": tok.refreshed,
             "verified_remote_quota": verify_quota,
         }
         if quota_text:
@@ -1363,7 +1351,6 @@ class ColabService:
                 ensured["slot"],
                 ensured["runtime"],
                 ensured["session"],
-                cfg.remote,
                 auto_refresh_minutes,
                 min_ttl_seconds=min_ttl_seconds,
                 probe_kernel_state=self._probe_kernel_state,

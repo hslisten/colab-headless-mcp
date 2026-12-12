@@ -71,10 +71,10 @@ def test_token_manager_refresh_cache_invalidation_and_redaction(tmp_path: Path, 
         endpoint=settings.endpoint,
         config_dir=tmp_path,
         oauth_file=tmp_path / "colab_oauth.json",
+        drive_token_file=tmp_path / "drive_token.json",
         state_file=tmp_path / "state.json",
         state_lock_file=tmp_path / "state.lock",
         gcloud_adc_file=tmp_path / "missing_adc.json",
-        rclone_conf_file=tmp_path / "rclone.conf",
     )
 
     manager = auth.TokenManager(settings)
@@ -142,3 +142,56 @@ def test_token_manager_refresh_cache_invalidation_and_redaction(tmp_path: Path, 
         manager.get_auth()
     assert "super_client_secret" not in str(exc_info.value)
     assert "1//super_refresh_token_123456" not in str(exc_info.value)
+
+
+def test_run_drive_pkce_login_reuses_colab_client_and_writes_0600_drive_token(
+    tmp_path: Path, monkeypatch
+):
+    import datetime as dt
+
+    settings = Settings.from_env(config_dir=tmp_path)
+    # Missing both --client-secret and colab_oauth.json must raise ColabSetupError.
+    with pytest.raises(auth.ColabSetupError, match="auth-drive"):
+        auth.run_drive_pkce_login(settings=settings)
+
+    # Seed colab_oauth.json so auth-drive reuses client_id / client_secret automatically.
+    auth.write_private_json(
+        settings.oauth_file,
+        {
+            "type": "authorized_user",
+            "client_id": "shared-cid.apps.googleusercontent.com",
+            "client_secret": "shared-secret",
+            "refresh_token": "1//colab_refresh",
+            "quota_project_id": "proj-1",
+        },
+    )
+
+    observed: dict[str, object] = {}
+
+    def fake_flow(client_id, client_secret, scopes, **kw):
+        observed["client_id"] = client_id
+        observed["client_secret"] = client_secret
+        observed["scopes"] = scopes
+        return {
+            "access_token": "ya29.drive_initial",
+            "refresh_token": "1//drive_refresh_tok",
+            "expires_in": 3600,
+        }
+
+    monkeypatch.setattr(auth, "_run_pkce_oauth_flow", fake_flow)
+    now = dt.datetime(2026, 12, 12, 12, 0, 0, tzinfo=dt.timezone.utc)
+    saved_path = auth.run_drive_pkce_login(settings=settings, now=now)
+
+    assert saved_path == settings.drive_token_file
+    assert observed == {
+        "client_id": "shared-cid.apps.googleusercontent.com",
+        "client_secret": "shared-secret",
+        "scopes": auth.DRIVE_OAUTH_SCOPES,
+    }
+    saved = json.loads(saved_path.read_text(encoding="utf-8"))
+    assert saved["refresh_token"] == "1//drive_refresh_tok"
+    assert saved["access_token"] == "ya29.drive_initial"
+    assert saved["expiry"] == "2026-12-12T13:00:00Z"
+    assert saved["scope"] == "https://www.googleapis.com/auth/drive"
+    if os.name == "posix":
+        assert (saved_path.stat().st_mode & 0o777) == 0o600

@@ -11,6 +11,7 @@ from colab_headless_mcp.config import (
     SPEC_ALIASES,
     SPECS,
     Settings,
+    drive_setup_guide,
     parse_spec_candidates,
     redact_secrets,
     valid_specs_summary,
@@ -27,6 +28,8 @@ def test_settings_env_override_and_xdg_fallback(monkeypatch, tmp_path: Path):
     custom_settings = Settings.from_env()
     assert custom_settings.config_dir == tmp_path / "custom"
     assert custom_settings.oauth_file == tmp_path / "custom" / "colab_oauth.json"
+    assert custom_settings.drive_token_file == tmp_path / "custom" / "drive_token.json"
+    assert "auth-drive" in drive_setup_guide(custom_settings.drive_token_file)
 
 
 def test_auto_gpu_order_is_subset_of_specs():

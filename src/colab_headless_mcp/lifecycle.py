@@ -56,7 +56,6 @@ class _DriveRefreshEntry:
     slot: str
     runtime: str
     session: str
-    remote: str
     every_minutes: int
     min_ttl_seconds: int
     stop_event: threading.Event = field(default_factory=threading.Event)
@@ -200,12 +199,11 @@ class SlotLifecycleManager:
         slot: str,
         runtime: str,
         session: str,
-        remote: str,
         every_minutes: int,
         *,
         min_ttl_seconds: int,
         probe_kernel_state: Callable[[str], str],
-        refresh_fn: Callable[[str, str, str, str, int], dict[str, Any]],
+        refresh_fn: Callable[[str, str, str, int], dict[str, Any]],
         interval_s: float | None = None,
         busy_retry_s: float = 60.0,
     ) -> dict[str, Any]:
@@ -225,7 +223,6 @@ class SlotLifecycleManager:
             slot=slot,
             runtime=runtime,
             session=session,
-            remote=remote,
             every_minutes=mins,
             min_ttl_seconds=max(0, int(min_ttl_seconds)),
         )
@@ -256,7 +253,6 @@ class SlotLifecycleManager:
                             entry.slot,
                             entry.runtime,
                             entry.session,
-                            entry.remote,
                             entry.min_ttl_seconds,
                         )
                         with self._lock:
@@ -284,7 +280,6 @@ class SlotLifecycleManager:
         thread.start()
         return {
             "enabled": True,
-            "remote": remote,
             "auto_refresh_minutes": mins,
         }
 
@@ -475,7 +470,6 @@ class SlotLifecycleManager:
             dr = self._drive_refreshers.get(slot)
             if dr is not None:
                 dr_info: dict[str, Any] = {
-                    "remote": dr.remote,
                     "every_minutes": dr.every_minutes,
                     "refreshes": dr.refreshes,
                 }

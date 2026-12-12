@@ -82,7 +82,6 @@ def test_drive_auto_refresh_validation_and_periodic_refresh():
             "dl",
             "runtimes/r1",
             "s1",
-            "gdrive",
             10,
             min_ttl_seconds=2400,
             probe_kernel_state=lambda _rt: "idle",
@@ -90,10 +89,10 @@ def test_drive_auto_refresh_validation_and_periodic_refresh():
         )
 
     refreshed = threading.Event()
-    calls: list[tuple[str, str, str, str, int]] = []
+    calls: list[tuple[str, str, str, int]] = []
 
-    def fake_refresh(slot: str, rt: str, ses: str, remote: str, min_ttl: int):
-        calls.append((slot, rt, ses, remote, min_ttl))
+    def fake_refresh(slot: str, rt: str, ses: str, min_ttl: int):
+        calls.append((slot, rt, ses, min_ttl))
         refreshed.set()
         return {"token_expiry": "2026-12-09T17:00:00Z", "ttl_seconds": 3600}
 
@@ -101,7 +100,6 @@ def test_drive_auto_refresh_validation_and_periodic_refresh():
         "dl",
         "runtimes/r1",
         "runtimes/r1/sessions/s1",
-        "gdrive",
         45,
         min_ttl_seconds=2400,
         probe_kernel_state=lambda _rt: "idle",
@@ -110,7 +108,7 @@ def test_drive_auto_refresh_validation_and_periodic_refresh():
     )
     assert res["enabled"] is True
     assert refreshed.wait(timeout=2.0) is True
-    assert calls[0] == ("dl", "runtimes/r1", "runtimes/r1/sessions/s1", "gdrive", 2400)
+    assert calls[0] == ("dl", "runtimes/r1", "runtimes/r1/sessions/s1", 2400)
     desc = mgr.describe_slot("dl")
     assert desc["drive_auto_refresh"]["refreshes"] >= 1
     assert desc["drive_auto_refresh"]["last_token_expiry"] == "2026-12-09T17:00:00Z"
@@ -120,7 +118,6 @@ def test_drive_auto_refresh_validation_and_periodic_refresh():
         "dl",
         "runtimes/r1",
         "runtimes/r1/sessions/s1",
-        "gdrive",
         0,
         min_ttl_seconds=2400,
         probe_kernel_state=lambda _rt: "idle",
