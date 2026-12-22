@@ -39,7 +39,14 @@ class ColabSetupError(RuntimeError):
 
 def write_private_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write a JSON file with 0600 permissions (POSIX)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        existed = path.parent.exists()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not existed or path.parent.name == "colab-headless-mcp":
+            with contextlib.suppress(OSError):
+                os.chmod(path.parent, 0o700)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         if os.name == "posix":

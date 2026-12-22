@@ -2,12 +2,53 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import os
 import re
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+
+class RequestCancelledError(RuntimeError):
+    """Raised when an in-flight MCP tool call is cancelled via `notifications/cancelled`."""
+
+
+@dataclass(frozen=True)
+class CallContext:
+    """Thread-local progress and cancellation callbacks bound during an MCP tool call."""
+
+    progress_cb: Callable[[float, float | None, str], None] | None = None
+    cancel_event: threading.Event | None = None
+
+
+_CALL_CONTEXT_LOCAL = threading.local()
+
+
+def current_call_context() -> CallContext:
+    """Return the active thread-local `CallContext` (or an empty default)."""
+    ctx = getattr(_CALL_CONTEXT_LOCAL, "current", None)
+    return ctx if isinstance(ctx, CallContext) else CallContext()
+
+
+@contextlib.contextmanager
+def bind_call_context(
+    *,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[CallContext]:
+    """Bind optional progress/cancel callbacks for the duration of a tool invocation."""
+    prev = getattr(_CALL_CONTEXT_LOCAL, "current", None)
+    ctx = CallContext(progress_cb=progress_cb, cancel_event=cancel_event)
+    _CALL_CONTEXT_LOCAL.current = ctx
+    try:
+        yield ctx
+    finally:
+        _CALL_CONTEXT_LOCAL.current = prev
+
 
 DEFAULT_ENDPOINT = "https://colaboratory.googleapis.com/mcp"
 PROTOCOL_VERSION = "2025-06-18"
@@ -55,7 +96,9 @@ SESSION_RE = re.compile(r"runtimes/[A-Za-z0-9._-]+/sessions/[A-Za-z0-9._-]+")
 
 _GOOGLE_ACCESS_TOKEN_RE = re.compile(r"ya29\.[A-Za-z0-9._~+/-]{10,}")
 _GOOGLE_REFRESH_TOKEN_RE = re.compile(r"1//[A-Za-z0-9._~+/-]{10,}")
+_GOOGLE_CLIENT_SECRET_RE = re.compile(r"GOCSPX-[A-Za-z0-9_-]{10,}")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_AUTH_TOKEN_RE = re.compile(r"(Authorization\s*:\s*token\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _JSON_TOKEN_FIELD_RE = re.compile(
     r'("(?:access_token|refresh_token|client_secret|token)"\s*:\s*")([^"]+)(")',
@@ -99,6 +142,13 @@ def default_gcloud_adc() -> Path:
     return Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime configuration resolved from environment variables and XDG defaults."""
@@ -110,6 +160,18 @@ class Settings:
     state_file: Path
     state_lock_file: Path
     gcloud_adc_file: Path
+    daemon_lock_file: Path | None = None
+    daemon_state_file: Path | None = None
+    daemon_log_file: Path | None = None
+    require_slot: bool = False
+
+    def __post_init__(self) -> None:
+        if self.daemon_lock_file is None:
+            object.__setattr__(self, "daemon_lock_file", self.config_dir / "colab_daemon.lock")
+        if self.daemon_state_file is None:
+            object.__setattr__(self, "daemon_state_file", self.config_dir / "colab_daemon.json")
+        if self.daemon_log_file is None:
+            object.__setattr__(self, "daemon_log_file", self.config_dir / "colab_daemon.log")
 
     @classmethod
     def from_env(cls, *, config_dir: Path | None = None) -> Settings:
@@ -123,6 +185,10 @@ class Settings:
             state_file=base / "colab_runtime_state.json",
             state_lock_file=base / "colab_runtime_state.lock",
             gcloud_adc_file=default_gcloud_adc(),
+            daemon_lock_file=base / "colab_daemon.lock",
+            daemon_state_file=base / "colab_daemon.json",
+            daemon_log_file=base / "colab_daemon.log",
+            require_slot=_parse_bool_env("COLAB_MCP_REQUIRE_SLOT", False),
         )
 
 
@@ -167,10 +233,23 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
             redacted = redacted.replace(cleaned, "[REDACTED]")
     redacted = _GOOGLE_ACCESS_TOKEN_RE.sub("[REDACTED_ACCESS_TOKEN]", redacted)
     redacted = _GOOGLE_REFRESH_TOKEN_RE.sub("[REDACTED_REFRESH_TOKEN]", redacted)
+    redacted = _GOOGLE_CLIENT_SECRET_RE.sub("[REDACTED_CLIENT_SECRET]", redacted)
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _AUTH_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _JWT_RE.sub("[REDACTED_JWT]", redacted)
     redacted = _JSON_TOKEN_FIELD_RE.sub(r"\1[REDACTED]\3", redacted)
     return redacted
+
+
+def redact_value(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
+    """Recursively scrub secrets from strings, lists, and dicts."""
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets)
+    if isinstance(value, list):
+        return [redact_value(item, extra_secrets) for item in value]
+    if isinstance(value, dict):
+        return {k: redact_value(v, extra_secrets) for k, v in value.items()}
+    return value
 
 
 def setup_guide(oauth_file: Path | None = None) -> str:

@@ -222,6 +222,47 @@ def test_job_exit_watcher_policies_preserve_vm_on_manual_kill_and_support_slot_r
     mgr.rename_slot("slot-a", "slot-b", swap=False)
     assert mgr.describe_slot("slot-a") == {}
     assert mgr.describe_slot("slot-b")["auto_delete_policies"] == {"j-run": "always"}
+    mgr.update_session("slot-b", "s-b-new")
+    assert mgr._keepalives["slot-b"].session == "s-b-new"
     assert mgr.cancel_job_watch(runtime="runtimes/r-a", job_id="j-run") == ["j-run"]
     assert "auto_delete_on_jobs" not in mgr.describe_slot("slot-b")
     mgr.close()
+
+
+def test_delete_with_retries_retries_and_reports_redacted_errors():
+    from colab_headless_mcp.lifecycle import delete_with_retries
+
+    attempts = 0
+    seen_errors: list[tuple[int, str]] = []
+
+    def flaky_del(_slot: str, _rt: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError("HTTP 503 with ya29.super_secret_token_123456")
+        return {"ok": True}
+
+    ok = delete_with_retries(
+        flaky_del,
+        "gpu",
+        "runtimes/r1",
+        max_attempts=4,
+        backoff_s=(0.0, 0.0, 0.0),
+        on_error=lambda idx, err: seen_errors.append((idx, err)),
+    )
+    assert ok is True
+    assert attempts == 3
+    assert len(seen_errors) == 2
+    assert "ya29.super_secret_token_123456" not in seen_errors[0][1]
+
+    always_fail_errors: list[str] = []
+    failed = delete_with_retries(
+        lambda _s, _r: {"ok": False, "detail": "upstream 502"},
+        "gpu",
+        "runtimes/r1",
+        max_attempts=2,
+        backoff_s=(0.0,),
+        on_error=lambda _idx, err: always_fail_errors.append(err),
+    )
+    assert failed is False
+    assert len(always_fail_errors) == 2

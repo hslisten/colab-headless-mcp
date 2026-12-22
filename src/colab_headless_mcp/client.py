@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import random
 import threading
 import time
 import urllib.error
@@ -25,8 +26,29 @@ from colab_headless_mcp.config import (
 _IDEMPOTENT_READ_TOOLS: frozenset[str] = frozenset(
     {"get_runtime", "list_runtimes", "get_subscription", "list_runtime_specs"}
 )
+_IDEMPOTENT_DELETE_TOOLS: frozenset[str] = frozenset({"delete_runtime"})
+_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "http 429",
+    "http 502",
+    "http 503",
+    "http 504",
+    "incompleteread",
+    "timed out",
+    "timeout",
+)
+_NOT_FOUND_MARKERS: tuple[str, ...] = (
+    "http 404",
+    "not_found",
+    "not found",
+    "does not exist",
+)
 _CONN_CACHE_MAX_TTL_S = 300.0
 _CONN_EXPIRY_MARGIN_S = 120.0
+
+
+def _is_not_found_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _NOT_FOUND_MARKERS)
 
 
 def _parse_iso_epoch(raw: str) -> float | None:
@@ -200,7 +222,13 @@ class ColabUpstreamClient:
         _retry_delay_s: float = 0.5,
     ) -> dict[str, Any]:
         self.ensure_initialized()
-        attempts = 2 if name in _IDEMPOTENT_READ_TOOLS else 1
+        is_delete = name in _IDEMPOTENT_DELETE_TOOLS
+        if is_delete:
+            attempts = 3
+        elif name in _IDEMPOTENT_READ_TOOLS:
+            attempts = 2
+        else:
+            attempts = 1
         resp: dict[str, Any] | None = None
         for attempt in range(attempts):
             try:
@@ -217,19 +245,24 @@ class ColabUpstreamClient:
                 urllib.error.URLError,
                 RuntimeError,
             ) as exc:
+                if is_delete and isinstance(exc, RuntimeError) and _is_not_found_error(str(exc)):
+                    if isinstance(arguments, dict) and arguments.get("name"):
+                        self.invalidate_connection_info(str(arguments["name"]))
+                    return {
+                        "text": "already deleted",
+                        "structured": {"already_deleted": True},
+                        "is_error": False,
+                    }
                 is_transient_runtime_err = isinstance(exc, RuntimeError) and any(
-                    marker in str(exc).lower()
-                    for marker in ("http 502", "http 503", "http 504", "incompleteread")
+                    marker in str(exc).lower() for marker in _TRANSIENT_MARKERS
                 )
                 retryable = not isinstance(exc, RuntimeError) or is_transient_runtime_err
                 if retryable and attempt + 1 < attempts:
                     if _retry_delay_s > 0:
-                        time.sleep(_retry_delay_s)
+                        jitter = random.uniform(0.75, 1.25)
+                        time.sleep(_retry_delay_s * (2**attempt) * jitter)
                     continue
                 raise
-
-        if name == "delete_runtime" and isinstance(arguments, dict) and arguments.get("name"):
-            self.invalidate_connection_info(str(arguments["name"]))
 
         result = (resp or {}).get("result") or {}
         content_items = result.get("content") or []
@@ -242,10 +275,20 @@ class ColabUpstreamClient:
                 structured = json.loads(text)
             except json.JSONDecodeError:
                 structured = None
+        is_error = bool(result.get("isError"))
+        if is_delete:
+            if isinstance(arguments, dict) and arguments.get("name"):
+                self.invalidate_connection_info(str(arguments["name"]))
+            if is_error and _is_not_found_error(text):
+                return {
+                    "text": "already deleted",
+                    "structured": {"already_deleted": True},
+                    "is_error": False,
+                }
         return {
             "text": text,
             "structured": structured,
-            "is_error": bool(result.get("isError")),
+            "is_error": is_error,
         }
 
     def invalidate_connection_info(self, runtime_name: str | None = None) -> None:

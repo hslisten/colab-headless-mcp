@@ -79,3 +79,15 @@ def test_redact_secrets_scrubs_tokens_jwts_and_explicit_values():
     assert "ref_xyz" not in cleaned
     assert "my_private_api_key_999" not in cleaned
     assert "[REDACTED]" in cleaned
+
+    extra_raw = "GOCSPX-AbCdEf1234567890 Authorization: token jupyter_secret_tok_99"
+    extra_clean = redact_secrets(extra_raw)
+    assert "GOCSPX-AbCdEf1234567890" not in extra_clean
+    assert "jupyter_secret_tok_99" not in extra_clean
+    assert "[REDACTED_CLIENT_SECRET]" in extra_clean
+
+    from colab_headless_mcp.config import redact_value
+
+    nested = redact_value({"a": ["ya29.tok_1234567890", {"b": "GOCSPX-1234567890ab"}]})
+    assert "ya29.tok_1234567890" not in str(nested)
+    assert "GOCSPX-1234567890ab" not in str(nested)

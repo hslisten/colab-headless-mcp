@@ -229,3 +229,49 @@ def test_call_tool_retries_idempotent_reads_once_on_timeout_not_mutations(monkey
     with pytest.raises(TimeoutError):
         client.call_tool("create_runtime", {}, _retry_delay_s=0.0)
     assert attempts == 1
+
+
+def test_call_tool_delete_runtime_retries_and_treats_404_as_idempotent(monkeypatch):
+    tokens = DummyTokens()
+    client = ColabUpstreamClient(tokens, endpoint="https://example.invalid/mcp")
+    client._session_id = "sid-1"
+    client._conn_cache["runtimes/r1"] = (9e12, {"url": "https://rt", "token": "t"})
+
+    attempts = 0
+
+    def flaky_delete(method, params=None, *, notify=False, timeout_s=660, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Colab MCP HTTP 503: Service Unavailable")
+        if attempts == 2:
+            raise TimeoutError("Read timed out")
+        return {"result": {"content": [{"type": "text", "text": "deleted"}]}}
+
+    monkeypatch.setattr(client, "rpc", flaky_delete)
+    res = client.call_tool("delete_runtime", {"name": "runtimes/r1"}, _retry_delay_s=0.0)
+    assert res["is_error"] is False
+    assert attempts == 3
+    assert "runtimes/r1" not in client._conn_cache
+
+    # 404 / NOT_FOUND (raised or isError payload) is treated as already deleted.
+    def not_found_exc(method, params=None, *, notify=False, timeout_s=660, **_kw):
+        raise RuntimeError("Colab MCP HTTP 404: NOT_FOUND")
+
+    monkeypatch.setattr(client, "rpc", not_found_exc)
+    res404 = client.call_tool("delete_runtime", {"name": "runtimes/gone"}, _retry_delay_s=0.0)
+    assert res404["is_error"] is False
+    assert res404["structured"] == {"already_deleted": True}
+
+    def not_found_payload(method, params=None, *, notify=False, timeout_s=660, **_kw):
+        return {
+            "result": {
+                "content": [{"type": "text", "text": "Runtime does not exist"}],
+                "isError": True,
+            }
+        }
+
+    monkeypatch.setattr(client, "rpc", not_found_payload)
+    res_gone = client.call_tool("delete_runtime", {"name": "runtimes/gone"}, _retry_delay_s=0.0)
+    assert res_gone["is_error"] is False
+    assert res_gone["structured"] == {"already_deleted": True}

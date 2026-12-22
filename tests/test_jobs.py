@@ -225,3 +225,134 @@ def test_job_shell_command_telemetry_and_post_command_even_on_failure(tmp_path: 
     assert meta["exit_code"] == 3
     assert meta["post_exit_code"] == 0
     assert marker.read_text(encoding="utf-8").strip() == "post_rc=3 id=shell-hook"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
+def test_job_startup_failure_reports_error_and_blocks_duplicate_active_id(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
+    bad_start = jobs.build_job_start_code(
+        "bad-cwd",
+        command="echo hi",
+        workdir=str(tmp_path / "does-not-exist"),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", bad_start],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    assert "failed to start" in proc.stderr.lower()
+
+    # Active job_id cannot be overwritten while running.
+    long_start = jobs.build_job_start_code("dup-job", "import time; time.sleep(10)")
+    ok_proc = subprocess.run(
+        [sys.executable, "-c", long_start],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert json.loads(ok_proc.stdout.strip())["status"] == "running"
+    try:
+        dup_proc = subprocess.run(
+            [sys.executable, "-c", long_start],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert dup_proc.returncode != 0
+        assert "already running" in dup_proc.stderr
+    finally:
+        kill_code = jobs.build_job_kill_code("dup-job", force=True)
+        subprocess.run([sys.executable, "-c", kill_code], check=True, timeout=10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
+def test_job_kill_sigterm_graceful_exit_marks_killed_and_skips_post_command(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
+    post_marker = tmp_path / "post_should_not_run.txt"
+    graceful_code = (
+        "import signal, sys, time\n"
+        "def _handle(_s, _f):\n"
+        "    time.sleep(0.5)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _handle)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    start_code = jobs.build_job_start_code(
+        "graceful-kill",
+        graceful_code,
+        post_command=f'echo ran > "{post_marker}"',
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", start_code],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    initial = json.loads(proc.stdout.strip())
+    log_file = Path(initial["log_path"])
+    deadline = time.time() + 5.0
+    while (
+        not log_file.is_file() or "ready" not in log_file.read_text(encoding="utf-8")
+    ) and time.time() < deadline:
+        time.sleep(0.05)
+
+    kill_code = jobs.build_job_kill_code("graceful-kill", force=False)
+    kproc = subprocess.run(
+        [sys.executable, "-c", kill_code],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    kmeta = json.loads(kproc.stdout.strip())
+    assert kmeta["ok"] is True
+    assert kmeta["status"] == "killed"
+    assert not post_marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
+def test_job_kill_terminates_stuck_post_command(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
+    start_code = jobs.build_job_start_code(
+        "stuck-post",
+        command="echo main-done",
+        post_command="echo post-started && sleep 30",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", start_code],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    initial = json.loads(proc.stdout.strip())
+    meta_file = Path(initial["meta_path"])
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        cur = json.loads(meta_file.read_text(encoding="utf-8"))
+        if cur.get("status") == "running_post" and cur.get("post_pgid"):
+            break
+        time.sleep(0.05)
+    assert cur["status"] == "running_post"
+    assert cur["post_pgid"] > 0
+
+    kproc = subprocess.run(
+        [sys.executable, "-c", jobs.build_job_kill_code("stuck-post", force=False)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    kmeta = json.loads(kproc.stdout.strip())
+    assert kmeta["status"] == "killed"

@@ -4,10 +4,9 @@ and job-exit runtime cleanup.
 
 from __future__ import annotations
 
-import contextlib
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +17,7 @@ DEFAULT_KEEPALIVE_INTERVAL_S = 600.0
 MIN_DRIVE_AUTO_REFRESH_MINUTES = 15
 MAX_DRIVE_AUTO_REFRESH_MINUTES = 55
 DEFAULT_JOB_WATCH_POLL_S = 30.0
+DEFAULT_DELETE_RETRY_BACKOFF_S: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"succeeded", "failed", "killed"})
 JOB_DELETE_POLICIES: dict[str, frozenset[str]] = {
     "never": frozenset(),
@@ -25,6 +25,47 @@ JOB_DELETE_POLICIES: dict[str, frozenset[str]] = {
     "on_success": frozenset({"succeeded"}),
     "always": TERMINAL_JOB_STATUSES,
 }
+
+
+def delete_with_retries(
+    delete_fn: Callable[[str, str], Any],
+    slot: str,
+    runtime: str,
+    *,
+    max_attempts: int = 5,
+    backoff_s: Sequence[float] = DEFAULT_DELETE_RETRY_BACKOFF_S,
+    stop_event: threading.Event | None = None,
+    on_error: Callable[[int, str], None] | None = None,
+) -> bool:
+    """Invoke `delete_fn(slot, runtime)` with bounded exponential backoff retries.
+
+    Treats returning `None` or a dict with truthy `ok` as success; records scrubbed errors
+    via `on_error(attempt_number, error_text)` rather than silently swallowing failures.
+    """
+    attempts = max(1, int(max_attempts))
+    for idx in range(attempts):
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            res = delete_fn(slot, runtime)
+            if isinstance(res, dict) and res.get("ok") is False:
+                detail = redact_secrets(str(res.get("detail") or "delete returned ok=false")[:200])
+                raise RuntimeError(detail)
+            return True
+        except Exception as exc:
+            err_text = redact_secrets(f"{type(exc).__name__}: {exc}"[:200])
+            if on_error is not None:
+                on_error(idx + 1, err_text)
+            if idx + 1 >= attempts:
+                return False
+            delay = float(backoff_s[min(idx, len(backoff_s) - 1)]) if backoff_s else 0.0
+            if delay > 0:
+                if stop_event is not None:
+                    if stop_event.wait(delay):
+                        return False
+                else:
+                    time.sleep(delay)
+    return False
 
 
 def validate_delete_policy(policy: str) -> str:
@@ -102,6 +143,7 @@ class SlotLifecycleManager:
         ping_fn: Callable[[str], Any],
         delete_fn: Callable[[str, str], Any],
         interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+        delete_retry_backoff_s: Sequence[float] = DEFAULT_DELETE_RETRY_BACKOFF_S,
     ) -> dict[str, Any]:
         """Enable, update, or disable (minutes=0) bounded keepalive for `slot`."""
         mins = int(minutes)
@@ -161,8 +203,20 @@ class SlotLifecycleManager:
                             entry.last_error = redact_secrets(str(exc)[:200])
 
                 if not entry.stop_event.is_set() and entry.auto_delete_on_expire:
-                    with contextlib.suppress(Exception):
-                        delete_fn(entry.slot, entry.runtime)
+
+                    def _record_ka_err(_attempt: int, err: str) -> None:
+                        with self._lock:
+                            entry.last_error = f"auto-delete failed: {err}"
+
+                    delete_with_retries(
+                        delete_fn,
+                        entry.slot,
+                        entry.runtime,
+                        max_attempts=max(1, len(delete_retry_backoff_s)),
+                        backoff_s=delete_retry_backoff_s,
+                        stop_event=entry.stop_event,
+                        on_error=_record_ka_err,
+                    )
             finally:
                 with self._lock:
                     if self._keepalives.get(entry.slot) is entry:
@@ -303,6 +357,7 @@ class SlotLifecycleManager:
         poll_status_fn: Callable[[str, str], dict[str, Any]],
         delete_fn: Callable[[str, str], Any],
         poll_interval_s: float = DEFAULT_JOB_WATCH_POLL_S,
+        delete_retry_backoff_s: Sequence[float] = DEFAULT_DELETE_RETRY_BACKOFF_S,
     ) -> dict[str, Any]:
         """Watch detached `job_id` and delete `runtime` according to `policy`.
 
@@ -352,8 +407,14 @@ class SlotLifecycleManager:
                         entry.last_status = status
                     if status in TERMINAL_JOB_STATUSES:
                         if status in delete_statuses and not entry.stop_event.is_set():
-                            with contextlib.suppress(Exception):
-                                delete_fn(entry.slot, entry.runtime)
+                            delete_with_retries(
+                                delete_fn,
+                                entry.slot,
+                                entry.runtime,
+                                max_attempts=max(1, len(delete_retry_backoff_s)),
+                                backoff_s=delete_retry_backoff_s,
+                                stop_event=entry.stop_event,
+                            )
                         return
             finally:
                 with self._lock:
@@ -392,6 +453,16 @@ class SlotLifecycleManager:
         for entry in entries:
             entry.stop_event.set()
         return sorted({entry.job_id for entry in entries})
+
+    def update_session(self, slot: str, session: str) -> None:
+        """Update cached session name on active keepalive and Drive auto-refresh entries."""
+        with self._lock:
+            ka = self._keepalives.get(slot)
+            if ka is not None:
+                ka.session = session
+            dr = self._drive_refreshers.get(slot)
+            if dr is not None:
+                dr.session = session
 
     def rename_slot(self, old_slot: str, new_slot: str, *, swap: bool = False) -> None:
         """Atomically re-key active lifecycle controllers when a slot is renamed or swapped."""
