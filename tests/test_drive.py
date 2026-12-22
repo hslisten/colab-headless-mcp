@@ -590,3 +590,269 @@ def test_remote_drive_throttling_and_upload_session_restart_on_404(
     fid = remote_drive.upload(src, "runs", chunk_mb=1, max_mb_s=0)
     assert fid == "fid_restarted"
     assert sessions == 2
+
+
+def test_remote_drive_new_sync_apis_session_pooling_locking_and_resumable_range(
+    drive_token_env: Path, tmp_path: Path, monkeypatch
+):
+    import hashlib
+    import threading
+
+    # 1. Thread-local requests.Session() pooling.
+    sessions_created = 0
+
+    class PoolHttp:
+        RequestException = RuntimeError
+
+        class Session:
+            def __init__(self) -> None:
+                nonlocal sessions_created
+                sessions_created += 1
+
+    monkeypatch.setattr(remote_drive, "_requests", PoolHttp())
+    s1 = remote_drive._get_transport()
+    s2 = remote_drive._get_transport()
+    assert s1 is s2
+    assert sessions_created == 1
+
+    # 2. read_bytes, delete (trash/permanent/missing_ok), orderBy, and concurrent mkdir lock.
+    seen_orders: list[str | None] = []
+    seen_fields: list[str | None] = []
+    mkdir_posts = 0
+    mkdir_lock = threading.Lock()
+    patched_trash: list[str] = []
+    hard_deleted: list[str] = []
+    folder_exists = False
+
+    class SyncFakeHttp:
+        RequestException = RuntimeError
+
+        def request(self, method: str, url: str, *, params=None, json=None, **_kw):
+            nonlocal mkdir_posts, folder_exists
+            q = (params or {}).get("q", "")
+            if url == remote_drive.API_FILES and method == "GET":
+                seen_orders.append((params or {}).get("orderBy"))
+                seen_fields.append((params or {}).get("fields"))
+                if "name = 'manifest.json'" in q:
+                    return _FakeHttpResponse(
+                        200,
+                        json_data={
+                            "files": [
+                                {
+                                    "id": "id_man",
+                                    "name": "manifest.json",
+                                    "size": "4",
+                                    "md5Checksum": hashlib.md5(b"{}\n\n").hexdigest(),
+                                    "modifiedTime": "2026-12-22T00:00:00Z",
+                                }
+                            ]
+                        },
+                    )
+                if "name = 'shared_dir'" in q:
+                    with mkdir_lock:
+                        files = [{"id": "f_shared", "name": "shared_dir"}] if folder_exists else []
+                    return _FakeHttpResponse(200, json_data={"files": files})
+                if "name = 'gone.bin'" in q:
+                    return _FakeHttpResponse(200, json_data={"files": []})
+                return _FakeHttpResponse(200, json_data={"files": []})
+            if url == remote_drive.API_FILES and method == "POST":
+                import time as _t
+
+                _t.sleep(0.03)
+                with mkdir_lock:
+                    mkdir_posts += 1
+                    folder_exists = True
+                return _FakeHttpResponse(200, json_data={"id": "f_shared"})
+            if url.endswith("/id_man") and method == "PATCH":
+                assert json == {"trashed": True}
+                patched_trash.append("id_man")
+                return _FakeHttpResponse(200, json_data={"id": "id_man"})
+            if url.endswith("/id_man") and method == "DELETE":
+                hard_deleted.append("id_man")
+                return _FakeHttpResponse(204)
+            raise AssertionError(f"Unexpected: {method} {url} {params}")
+
+        def get(self, url: str, *, params=None, headers=None, stream=False, timeout=120):
+            return _FakeHttpResponse(200, body=b"{}\n\n", headers={"Content-Length": "4"})
+
+    monkeypatch.setattr(remote_drive, "_requests", SyncFakeHttp())
+    assert remote_drive.read_bytes("manifest.json", max_mb_s=0) == b"{}\n\n"
+    assert "modifiedTime desc" in seen_orders
+    assert any(f and "md5Checksum" in f and "modifiedTime" in f for f in seen_fields)
+
+    assert remote_drive.delete("manifest.json") is True
+    assert patched_trash == ["id_man"]
+    assert remote_drive.delete("manifest.json", permanent=True) is True
+    assert hard_deleted == ["id_man"]
+    assert remote_drive.delete("gone.bin", missing_ok=True) is False
+    with pytest.raises(FileNotFoundError):
+        remote_drive.delete("gone.bin")
+
+    # Concurrent mkdir for same path must issue exactly one POST.
+    remote_drive.clear_cache()
+    ids: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: ids.append(remote_drive.mkdir("shared_dir")))
+        for _ in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert ids == ["f_shared"] * 4
+    assert mkdir_posts == 1
+
+    # 3. Recursive download_dir + verify_md5 catches same-size modified local file.
+    local_dir = tmp_path / "dl_rec"
+    (local_dir / "sub").mkdir(parents=True)
+    stale_file = local_dir / "sub" / "item.bin"
+    stale_file.write_bytes(b"XXXX")  # same length (4) as "GOOD", different MD5!
+    good_md5 = hashlib.md5(b"GOOD").hexdigest()
+
+    monkeypatch.setattr(
+        remote_drive,
+        "ls",
+        lambda path="", suffix="", include_folders=False: (
+            [{"id": "d_sub", "name": "sub", "mimeType": remote_drive.FOLDER_MIME}]
+            if path == "lake"
+            else [
+                {
+                    "id": "id_item",
+                    "name": "item.bin",
+                    "size": "4",
+                    "md5Checksum": good_md5,
+                    "mimeType": "application/octet-stream",
+                }
+            ]
+        ),
+    )
+
+    class ItemHttp:
+        RequestException = RuntimeError
+
+        def get(self, url: str, **_kw):
+            return _FakeHttpResponse(200, body=b"GOOD", headers={"Content-Length": "4"})
+
+    monkeypatch.setattr(remote_drive, "_requests", ItemHttp())
+    fetched = remote_drive.download_dir(
+        "lake", local_dir, max_mb_s=0, recursive=True, skip_existing=True, verify_md5=True
+    )
+    assert [p.relative_to(local_dir).as_posix() for p in fetched] == ["sub/item.bin"]
+    assert stale_file.read_bytes() == b"GOOD"
+
+    # 4. upload_dir with skip_existing & verify_md5 skips intact files and uploads new ones.
+    up_src = tmp_path / "bundle"
+    (up_src / "nested").mkdir(parents=True)
+    (up_src / "same.bin").write_bytes(b"SAME")
+    (up_src / "nested" / "new.bin").write_bytes(b"NEW!")
+    monkeypatch.setattr(remote_drive, "_resolve_folder", lambda p, create=False: f"fid_{p}")
+    monkeypatch.setattr(
+        remote_drive,
+        "ls",
+        lambda path="", include_folders=False: (
+            [
+                {
+                    "id": "existing_same",
+                    "name": "same.bin",
+                    "size": "4",
+                    "md5Checksum": hashlib.md5(b"SAME").hexdigest(),
+                }
+            ]
+            if path == "runs/b"
+            else []
+        ),
+    )
+    uploaded_names: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        remote_drive,
+        "upload",
+        lambda lp, rd, remote_name=None, chunk_mb=16, max_mb_s=25.0: (
+            uploaded_names.append((remote_name or Path(lp).name, rd)) or "new_id"
+        ),
+    )
+    out_ids = remote_drive.upload_dir(
+        up_src, "runs/b", skip_existing=True, verify_md5=True, max_mb_s=0
+    )
+    assert sorted(out_ids) == ["existing_same", "new_id"]
+    assert uploaded_names == [("new.bin", "runs/b/nested")]
+
+
+def test_remote_drive_extended_401_and_resumable_308_range_reconciliation(
+    drive_token_env: Path, tmp_path: Path, monkeypatch
+):
+    calls_401 = 0
+
+    class AuthRetryHttp:
+        RequestException = RuntimeError
+
+        def request(self, method: str, url: str, **_kw):
+            nonlocal calls_401
+            calls_401 += 1
+            if calls_401 <= 7:
+                return _FakeHttpResponse(401)
+            return _FakeHttpResponse(200, json_data={"storageQuota": {"usage": "0"}})
+
+    monkeypatch.setattr(remote_drive, "_requests", AuthRetryHttp())
+    assert remote_drive.about() == {"storageQuota": {"usage": "0"}}
+    assert calls_401 == 8
+
+    # Resumable upload handles 308 Range partial offset and queries bytes */total on error.
+    big = tmp_path / "resume.bin"
+    big.write_bytes(b"0123456789ABCDEF")
+    queried_status = False
+    first_chunk_err = True
+    seen_ranges: list[str] = []
+
+    class RangeResumeHttp:
+        RequestException = RuntimeError
+
+        def request(self, method: str, url: str, *, params=None, **_kw):
+            if url == remote_drive.API_FILES:
+                q = (params or {}).get("q", "")
+                if "name = 'runs'" in q:
+                    return _FakeHttpResponse(200, json_data={"files": [{"id": "f_runs"}]})
+                return _FakeHttpResponse(200, json_data={"files": []})
+            return _FakeHttpResponse(200, headers={"Location": "https://upload.invalid/res"})
+
+        def put(self, url: str, *, headers=None, data=b"", timeout=180):
+            nonlocal queried_status, first_chunk_err
+            cr = (headers or {}).get("Content-Range", "")
+            seen_ranges.append(cr)
+            if cr == "bytes */16":
+                queried_status = True
+                return _FakeHttpResponse(308, headers={"Range": "bytes=0-7"})
+            if first_chunk_err:
+                first_chunk_err = False
+                raise OSError("connection reset mid-chunk")
+            assert cr == "bytes 8-15/16"
+            assert data == b"89ABCDEF"
+            return _FakeHttpResponse(200, json_data={"id": "fid_resumed"})
+
+    monkeypatch.setattr(remote_drive, "_requests", RangeResumeHttp())
+    assert remote_drive.upload(big, "runs", chunk_mb=1, max_mb_s=0) == "fid_resumed"
+    assert queried_status is True
+    assert "bytes */16" in seen_ranges
+
+
+def test_remote_drive_new_cli_subcommands(
+    drive_token_env: Path, tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.setattr(remote_drive, "read_bytes", lambda rp, max_mb_s=25.0: b"hello")
+    assert remote_drive.main(["cat", "manifest.json"]) == 0
+    assert capsys.readouterr().out == "hello"
+
+    monkeypatch.setattr(
+        remote_drive, "delete", lambda rp, permanent=False, missing_ok=False: not missing_ok
+    )
+    assert remote_drive.main(["rm", "old.bin", "--permanent"]) == 0
+    assert capsys.readouterr().out.strip() == "deleted"
+    assert remote_drive.main(["rm", "old.bin", "--missing-ok"]) == 0
+    assert capsys.readouterr().out.strip() == "missing"
+
+    monkeypatch.setattr(
+        remote_drive,
+        "upload_dir",
+        lambda ld, rd, **_kw: ["id1", "id2"],
+    )
+    assert remote_drive.main(["upload-dir", str(tmp_path), "runs/b", "--verify-md5"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["id1", "id2"]
