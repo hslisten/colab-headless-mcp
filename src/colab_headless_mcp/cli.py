@@ -7,8 +7,8 @@ import json
 import sys
 from pathlib import Path
 
-from colab_headless_mcp import __version__, auth
-from colab_headless_mcp.config import Settings
+from colab_headless_mcp import __version__, auth, daemon
+from colab_headless_mcp.config import Settings, redact_secrets, valid_specs_summary
 from colab_headless_mcp.server import McpStdioServer
 from colab_headless_mcp.tools import ColabService
 
@@ -73,11 +73,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove dead/reclaimed local slots missing from active runtimes",
     )
 
+    p_daemon = sub.add_parser(
+        "daemon",
+        help="Manage the cross-session detached lifecycle daemon (keepalive/refresh/auto-delete)",
+    )
+    p_daemon.add_argument(
+        "action",
+        choices=("run", "status", "stop"),
+        default="run",
+        nargs="?",
+        help="Daemon action: run (foreground), status, or stop",
+    )
+
     p_ens = sub.add_parser(
         "ensure", help="Provision, reuse, keepalive, or rename/swap a Colab runtime slot"
     )
-    p_ens.add_argument("--slot", default=None)
-    p_ens.add_argument("--spec", default="auto")
+    p_ens.add_argument("--slot", default=None, help="Named slot for multi-runtime orchestration")
+    p_ens.add_argument(
+        "--spec",
+        default="auto",
+        help=f"Hardware spec, alias, or comma-separated priority list ({valid_specs_summary()})",
+    )
     p_ens.add_argument(
         "--rename-to",
         default=None,
@@ -132,11 +148,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("script_args", nargs="*")
 
     p_up = sub.add_parser("upload", help="Upload a local file or directory to Colab")
-    p_up.add_argument("--slot", default=None)
-    p_up.add_argument("--runtime", default=None)
-    p_up.add_argument("--local", required=True)
-    p_up.add_argument("--remote", required=True)
-    p_up.add_argument("-r", "--recursive", action="store_true")
+    p_up.add_argument("--slot", default=None, help="Named slot holding the target runtime")
+    p_up.add_argument("--runtime", default=None, help="Explicit runtime name (runtimes/...)")
+    p_up.add_argument("--local", required=True, help="Local source file or directory path")
+    p_up.add_argument("--remote", required=True, help="Remote destination path on Colab")
+    p_up.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Recursively upload a local directory",
+    )
     p_up.add_argument(
         "--pack",
         action="store_true",
@@ -152,20 +173,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude",
         action="append",
         default=None,
-        help="Glob or directory name to exclude on recursive upload (repeatable)",
+        help="Extra glob/name pattern to append to default excludes (repeatable)",
     )
     p_up.add_argument(
         "--no-default-excludes",
         action="store_true",
-        help="Disable default recursive upload excludes (.git, __pycache__, .venv, ...)",
+        help="Disable default recursive upload excludes (.git, target, .env*, secrets, ...)",
     )
 
     p_dl = sub.add_parser("download", help="Stream-download a file or directory from Colab")
-    p_dl.add_argument("--slot", default=None)
-    p_dl.add_argument("--runtime", default=None)
-    p_dl.add_argument("--remote", required=True)
-    p_dl.add_argument("--local", required=True)
-    p_dl.add_argument("-r", "--recursive", action="store_true")
+    p_dl.add_argument("--slot", default=None, help="Named slot holding the target runtime")
+    p_dl.add_argument("--runtime", default=None, help="Explicit runtime name (runtimes/...)")
+    p_dl.add_argument("--remote", required=True, help="Remote source path on Colab")
+    p_dl.add_argument("--local", required=True, help="Local destination file or directory path")
+    p_dl.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Recursively download a remote directory",
+    )
+    p_dl.add_argument(
+        "--pack",
+        action="store_true",
+        help="Pack remote directory as .tar.gz on Colab and safely unpack locally",
+    )
     p_dl.add_argument(
         "--concurrency",
         type=int,
@@ -272,13 +303,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_sec = sub.add_parser("inject-secret", help="Inject an allowlisted secret into Colab RAM")
-    p_sec.add_argument("--name", required=True)
-    p_sec.add_argument("--slot", default=None)
-    p_sec.add_argument("--spec", default="auto")
+    p_sec.add_argument("--name", required=True, help="Allowlisted environment variable name")
+    p_sec.add_argument("--slot", default=None, help="Named slot holding the target runtime")
+    p_sec.add_argument("--spec", default="auto", help="Hardware spec if creating a runtime")
 
     p_del = sub.add_parser("delete", help="Delete an active Colab runtime")
-    p_del.add_argument("--slot", default=None)
-    p_del.add_argument("--runtime", default=None)
+    p_del.add_argument("--slot", default=None, help="Named slot to delete")
+    p_del.add_argument("--runtime", default=None, help="Explicit runtime name (runtimes/...)")
 
     return parser
 
@@ -290,6 +321,32 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
 
     if args.command in (None, "serve"):
         McpStdioServer(service=service or ColabService(settings)).serve_forever()
+        return 0
+
+    try:
+        return _dispatch_command(args, parser, settings, service=service)
+    except Exception as exc:
+        safe = redact_secrets(f"{type(exc).__name__}: {exc}")
+        print(safe, file=sys.stderr)
+        return 1
+
+
+def _dispatch_command(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    settings: Settings,
+    *,
+    service: ColabService | None = None,
+) -> int:
+    if args.command == "daemon":
+        if args.action == "status":
+            print(json.dumps(daemon.get_daemon_status(settings), indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "stop":
+            print(json.dumps(daemon.stop_daemon(settings), indent=2, ensure_ascii=False))
+            return 0
+        reason = daemon.LifecycleDaemon(settings, service=service).serve_forever()
+        print(json.dumps({"ok": True, "exit_reason": reason}, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "auth":
@@ -363,6 +420,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
             "concurrency": args.concurrency,
         }
         if args.no_default_excludes:
+            upload_args["use_default_excludes"] = False
             upload_args["exclude"] = list(args.exclude or [])
         elif args.exclude is not None:
             upload_args["exclude"] = list(args.exclude)
@@ -375,6 +433,7 @@ def main(argv: list[str] | None = None, *, service: ColabService | None = None) 
                 "remote_path": args.remote,
                 "local_path": args.local,
                 "recursive": bool(args.recursive),
+                "pack": bool(args.pack),
                 "concurrency": args.concurrency,
             }
         )

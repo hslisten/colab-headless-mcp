@@ -9,7 +9,13 @@ import threading
 from typing import Any, TextIO
 
 from colab_headless_mcp import __version__
-from colab_headless_mcp.config import PROTOCOL_VERSION, SERVER_NAME, redact_secrets
+from colab_headless_mcp.config import (
+    PROTOCOL_VERSION,
+    SERVER_NAME,
+    RequestCancelledError,
+    bind_call_context,
+    redact_secrets,
+)
 from colab_headless_mcp.tools import ColabService
 
 
@@ -32,6 +38,8 @@ class McpStdioServer:
         self._stderr = sys.stderr if stderr is None else stderr
         self._max_workers = max(1, int(max_workers))
         self._write_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[Any, threading.Event] = {}
 
     def _send(self, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False) + "\n"
@@ -56,7 +64,16 @@ class McpStdioServer:
                 },
             }
 
-        if method in ("notifications/initialized", "notifications/cancelled"):
+        if method == "notifications/initialized":
+            return None
+
+        if method == "notifications/cancelled":
+            params = message.get("params") or {}
+            req_id = params.get("requestId")
+            with self._inflight_lock:
+                cancel_ev = self._inflight.get(req_id)
+            if cancel_ev is not None:
+                cancel_ev.set()
             return None
 
         if method == "ping":
@@ -89,8 +106,36 @@ class McpStdioServer:
                         "isError": True,
                     },
                 }
+            progress_token = (params.get("_meta") or {}).get("progressToken")
+            cancel_event = threading.Event()
+            if msg_id is not None:
+                with self._inflight_lock:
+                    self._inflight[msg_id] = cancel_event
+
+            progress_cb = None
+            if progress_token is not None:
+
+                def _emit_progress(progress: float, total: float | None, message_text: str) -> None:
+                    prog_params: dict[str, Any] = {
+                        "progressToken": progress_token,
+                        "progress": progress,
+                        "message": message_text,
+                    }
+                    if total is not None:
+                        prog_params["total"] = total
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": prog_params,
+                        }
+                    )
+
+                progress_cb = _emit_progress
+
             try:
-                out = tool_meta["handler"](params.get("arguments") or {})
+                with bind_call_context(progress_cb=progress_cb, cancel_event=cancel_event):
+                    out = tool_meta["handler"](params.get("arguments") or {})
                 text_out = (
                     out if isinstance(out, str) else json.dumps(out, indent=2, ensure_ascii=False)
                 )
@@ -98,6 +143,15 @@ class McpStdioServer:
                 if isinstance(out, dict):
                     result_obj["structuredContent"] = out
                 return {"jsonrpc": "2.0", "id": msg_id, "result": result_obj}
+            except RequestCancelledError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Cancelled: {exc}"}],
+                        "isError": True,
+                    },
+                }
             except Exception as exc:
                 safe_error = redact_secrets(f"{type(exc).__name__}: {exc}")
                 return {
@@ -108,6 +162,10 @@ class McpStdioServer:
                         "isError": True,
                     },
                 }
+            finally:
+                if msg_id is not None:
+                    with self._inflight_lock:
+                        self._inflight.pop(msg_id, None)
 
         if msg_id is not None:
             return {

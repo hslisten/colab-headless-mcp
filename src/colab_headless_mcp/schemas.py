@@ -43,7 +43,9 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                 "an acceptable spec becomes available, keepalive_minutes (with optional "
                 "auto_delete_on_expire) to prevent idle reclamation for a bounded duration, or "
                 "rename_to (with optional swap=true) to remap/swap active slot names without "
-                f"restarting VMs. Valid specs: {specs_text}."
+                "restarting VMs. Keepalive policies persist in state.json and are supervised by "
+                "an on-demand cross-session daemon. "
+                f"Valid specs: {specs_text}."
             ),
             "inputSchema": {
                 "type": "object",
@@ -177,6 +179,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             "description": (
                 "Manage detached background Python or shell jobs under /tmp/colab-jobs/<job_id>/ "
                 "without blocking the main Jupyter kernel or risking HTTP proxy drops. "
+                "Auto-delete watchers persist across sessions via the on-demand daemon. "
                 "Actions: 'start' (launch inline `code`, local `.py` `path`, or shell `command`, "
                 "with optional `post_command` artifact hook and `delete_runtime_on` / "
                 "`delete_runtime_on_exit` policy), 'status' (non-blocking meta.json + live "
@@ -391,9 +394,18 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Optional glob/name patterns to skip on recursive upload "
-                            "(defaults to .git, __pycache__, .venv, node_modules, *.pyc; "
-                            "pass [] to disable)"
+                            "Extra glob/name patterns to append to default excludes "
+                            "(.git, __pycache__, .venv, node_modules, target, dist, build, "
+                            "*.egg-info, *.pyc, .env*, client_secret*.json, colab_oauth.json, "
+                            "drive_token.json, *.pem, *.key). Set use_default_excludes=false "
+                            "(or pass []) to disable defaults."
+                        ),
+                    },
+                    "use_default_excludes": {
+                        "type": "boolean",
+                        "description": (
+                            "Include built-in artifact and secret exclusions (default: true). "
+                            "When true, 'exclude' appends to the default list."
                         ),
                     },
                     "runtime": {"type": "string", "description": "Optional runtime name"},
@@ -407,8 +419,9 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             "title": "Download a file or directory from Colab to local disk",
             "description": (
                 "Stream-download files (or directories with recursive=true) from Colab via "
-                "Jupyter connectionInfo with atomic staging and bounded concurrency "
-                "(non-blocking)."
+                "Jupyter connectionInfo with atomic staging, Content-Length verification, and "
+                "bounded concurrency (non-blocking). Optionally set pack=true on directory "
+                "downloads to pack `.tar.gz` on Colab and unpack safely locally."
             ),
             "inputSchema": {
                 "type": "object",
@@ -424,6 +437,14 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                     "recursive": {
                         "type": "boolean",
                         "description": "Download a remote directory recursively (default: false)",
+                    },
+                    "pack": {
+                        "type": "boolean",
+                        "description": (
+                            "Pack remote directory into a single `.tar.gz` archive on Colab and "
+                            "safely unpack locally (faster for many small files; requires idle "
+                            "kernel, default: false)"
+                        ),
                     },
                     "concurrency": {
                         "type": "integer",
@@ -451,7 +472,7 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                 "downloads, 16 MiB resumable uploads, and automatic 401 token re-reads). "
                 "Automatically refreshes locally when remaining TTL is below min_ttl_seconds "
                 "(default: 2400 s). Set auto_refresh_minutes (e.g. 45) to keep multi-hour "
-                "detached jobs authenticated continuously."
+                "detached jobs authenticated continuously via the cross-session daemon."
             ),
             "inputSchema": {
                 "type": "object",
@@ -546,7 +567,8 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
             "title": "Delete a Colab runtime and stop billing compute units",
             "description": (
                 "Destroy the specified (or currently managed) Colab runtime immediately and "
-                "stop any active keepalive, Drive auto-refresh, or job-exit watchers for it."
+                "stop any active keepalive, Drive auto-refresh, or job-exit watchers for it "
+                "(including persisted policies supervised by the cross-session daemon)."
             ),
             "inputSchema": {
                 "type": "object",

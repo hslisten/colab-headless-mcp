@@ -1052,3 +1052,198 @@ def test_v05_kill_keep_runtime_watch_fleet_tail_and_slot_swap(tmp_path: Path, mo
     )
     assert json.loads(capsys.readouterr().out)["delete_runtime_on"] == "never"
     service.close()
+
+
+def test_v07_require_slot_result_redaction_busy_secret_download_pack_and_cli_redaction(
+    tmp_path: Path, monkeypatch, capsys
+):
+    # 1. COLAB_MCP_REQUIRE_SLOT blocks implicit default_slot calls.
+    monkeypatch.setenv("COLAB_MCP_REQUIRE_SLOT", "1")
+    settings = Settings.from_env(config_dir=tmp_path)
+    assert settings.require_slot is True
+    client = MockUpstreamClient()
+    service = ColabService(
+        settings=settings,
+        client=client,  # type: ignore[arg-type]
+        state=StateStore(settings.state_file, settings.state_lock_file),
+    )
+    with pytest.raises(ValueError, match="COLAB_MCP_REQUIRE_SLOT"):
+        service.handle_ensure_runtime({"spec": "cpu"})
+    with pytest.raises(ValueError, match="COLAB_MCP_REQUIRE_SLOT"):
+        service.handle_exec({"code": "print(1)"})
+    with pytest.raises(ValueError, match="COLAB_MCP_REQUIRE_SLOT"):
+        service.handle_delete({})
+    # status/list/all_slots job list stay allowed without slot.
+    assert "daemon" in service.handle_status({})
+    assert "managed_state" in service.handle_list({})
+    assert service.handle_job({"action": "list", "all_slots": True})["all_slots"] is True
+
+    # 2. new_session=True syncs lifecycle keepalive session.
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    first = service.handle_ensure_runtime({"slot": "g1", "spec": "cpu", "keepalive_minutes": 10})
+    orig_call = client.call_tool
+
+    def new_ses_call(name: str, arguments=None, *, timeout_s=660):
+        if name == "create_session":
+            return {
+                "text": "",
+                "structured": {"name": f"{(arguments or {})['parent']}/sessions/s-v2"},
+                "is_error": False,
+            }
+        return orig_call(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = new_ses_call  # type: ignore[method-assign]
+    renewed = service.handle_ensure_runtime({"slot": "g1", "spec": "cpu", "new_session": True})
+    assert renewed["session"].endswith("/s-v2")
+    assert renewed["session"] != first["session"]
+    assert service.lifecycle._keepalives["g1"].session == renewed["session"]
+
+    # 3. execute_in_session redacts structured['result'].
+    def leaky_result(name: str, arguments=None, *, timeout_s=660):
+        if name == "execute_code":
+            return {
+                "text": "",
+                "structured": {
+                    "stdout": "",
+                    "stderr": "",
+                    "result": {"tok": "ya29.super_leaked_result_token"},
+                },
+                "is_error": False,
+            }
+        return new_ses_call(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = leaky_result  # type: ignore[method-assign]
+    res = service.execute_in_session(renewed["session"], "x")
+    assert "ya29.super_leaked_result_token" not in json.dumps(res["result"])
+
+    # 4. handle_inject_secret fast-fails when kernel is busy.
+    monkeypatch.setenv("COLAB_MCP_ALLOWED_ENV", "API_TOK")
+    monkeypatch.setenv("API_TOK", "sec_val_12345")
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "busy"}],
+    )
+    with pytest.raises(RuntimeError, match="currently busy"):
+        service.handle_inject_secret({"slot": "g1", "name": "API_TOK"})
+
+    # 5. download(pack=True) packs remotely, downloads, unpacks, and cleans remote tar.
+    monkeypatch.setattr(
+        jupyter,
+        "list_kernels",
+        lambda _c, _rt, timeout_s=5: [{"id": "k1", "name": "python3", "execution_state": "idle"}],
+    )
+    cleaned_remote: list[str] = []
+
+    def pack_exec(name: str, arguments=None, *, timeout_s=660):
+        if name == "execute_code":
+            return {
+                "text": "",
+                "structured": {
+                    "stdout": json.dumps({"files": 1, "raw_bytes": 5, "archive_bytes": 20}),
+                    "stderr": "",
+                },
+                "is_error": False,
+            }
+        return new_ses_call(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = pack_exec  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        jupyter,
+        "download_file",
+        lambda _c, _rt, rp, lp: {"ok": True, "remote_path": rp, "local_path": lp, "bytes": 20},
+    )
+    monkeypatch.setattr(jupyter, "unpack_tar_gz_safe", lambda _arc, _dst: 1)
+    monkeypatch.setattr(
+        jupyter, "delete_remote_file", lambda _c, _rt, rp: cleaned_remote.append(rp) or True
+    )
+    packed_dl = service.handle_download(
+        {"slot": "g1", "remote_path": "/tmp/out", "local_path": str(tmp_path / "out"), "pack": True}
+    )
+    assert packed_dl["ok"] is True
+    assert packed_dl["via"] == "tar.gz"
+    assert len(cleaned_remote) == 1
+
+    # 6. CLI catches exceptions and redacts secrets in stderr.
+    def boom(_args):
+        raise RuntimeError("boom ya29.cli_secret_token_99999")
+
+    monkeypatch.setattr(service, "handle_status", boom)
+    rc = cli.main(["status"], service=service)
+    assert rc == 1
+    err_text = capsys.readouterr().err
+    assert "ya29.cli_secret_token_99999" not in err_text
+    assert "[REDACTED_ACCESS_TOKEN]" in err_text
+    service.close()
+
+
+def test_mcp_progress_notifications_and_cancellation(tmp_path: Path):
+    import threading
+
+    service, client = _make_service(tmp_path)
+    orig_call = client.call_tool
+    polling_started = threading.Event()
+
+    def always_exhausted(name: str, arguments=None, *, timeout_s=660):
+        if name == "create_runtime":
+            polling_started.set()
+            return {
+                "text": "RESOURCE_EXHAUSTED: no GPU",
+                "structured": None,
+                "is_error": True,
+            }
+        return orig_call(name, arguments, timeout_s=timeout_s)
+
+    client.call_tool = always_exhausted  # type: ignore[method-assign]
+    out_buf = io.StringIO()
+    server = McpStdioServer(service=service, stdout=out_buf)
+
+    call_result: list[dict[str, Any] | None] = []
+
+    def run_call() -> None:
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": "wait-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "ensure_runtime",
+                    "arguments": {
+                        "slot": "h100",
+                        "spec": "gpu_h100",
+                        "wait_timeout_seconds": 30,
+                        "retry_interval_seconds": 5,
+                    },
+                    "_meta": {"progressToken": "prog-42"},
+                },
+            }
+        )
+        call_result.append(resp)
+
+    t = threading.Thread(target=run_call)
+    t.start()
+    assert polling_started.wait(timeout=3.0) is True
+    server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": "wait-1"},
+        }
+    )
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+
+    emitted = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert any(
+        msg.get("method") == "notifications/progress"
+        and msg["params"]["progressToken"] == "prog-42"
+        for msg in emitted
+    )
+    assert call_result[0] is not None
+    assert call_result[0]["result"]["isError"] is True
+    assert "Cancelled" in call_result[0]["result"]["content"][0]["text"]
+    service.close()

@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import http.client
 import json
+import os
 import random
 import secrets as py_secrets
 import threading
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from colab_headless_mcp import drive, jobs, jupyter, secrets
+from colab_headless_mcp import daemon, drive, jobs, jupyter, secrets
 from colab_headless_mcp.auth import TokenManager
 from colab_headless_mcp.client import ColabUpstreamClient
 from colab_headless_mcp.config import (
@@ -26,14 +27,24 @@ from colab_headless_mcp.config import (
     RUNTIME_RE,
     SESSION_RE,
     SPECS,
+    RequestCancelledError,
     Settings,
+    current_call_context,
     parse_spec_candidates,
     redact_secrets,
+    redact_value,
 )
-from colab_headless_mcp.lifecycle import SlotLifecycleManager, validate_delete_policy
+from colab_headless_mcp.lifecycle import (
+    MAX_DRIVE_AUTO_REFRESH_MINUTES,
+    MAX_KEEPALIVE_MINUTES,
+    MIN_DRIVE_AUTO_REFRESH_MINUTES,
+    SlotLifecycleManager,
+    validate_delete_policy,
+)
 from colab_headless_mcp.schemas import MAX_WAIT_TIMEOUT_S, build_tool_registry
 from colab_headless_mcp.state import (
     StateStore,
+    describe_persisted_lifecycle,
     rename_slot,
     resolve_runtime_name,
     resolve_slot_key,
@@ -181,15 +192,28 @@ def _build_command_wrapper(command: str | list[str], workdir: str | None = None)
             raise ValueError("'command' argv list must be non-empty")
         argv_expr = repr(argv_list)
     return (
-        "import os, subprocess, sys\n"
+        "import os, subprocess, sys, threading\n"
         f"_argv = {argv_expr}\n"
-        f"_proc = subprocess.run(_argv, cwd={cwd_val!r}, capture_output=True, text=True)\n"
-        "if _proc.stdout:\n"
-        "    sys.stdout.write(_proc.stdout)\n"
-        "if _proc.stderr:\n"
-        "    sys.stderr.write(_proc.stderr)\n"
-        "if _proc.returncode != 0:\n"
-        "    raise RuntimeError(f'Command exited with code {_proc.returncode}')\n"
+        f"_proc = subprocess.Popen(\n"
+        f"    _argv, cwd={cwd_val!r}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n"
+        "    text=True, bufsize=1\n"
+        ")\n"
+        "def _pump(_src, _dst):\n"
+        "    try:\n"
+        "        for _line in _src:\n"
+        "            _dst.write(_line)\n"
+        "            _dst.flush()\n"
+        "    finally:\n"
+        "        _src.close()\n"
+        "_t_out = threading.Thread(target=_pump, args=(_proc.stdout, sys.stdout), daemon=True)\n"
+        "_t_err = threading.Thread(target=_pump, args=(_proc.stderr, sys.stderr), daemon=True)\n"
+        "_t_out.start()\n"
+        "_t_err.start()\n"
+        "_rc = _proc.wait()\n"
+        "_t_out.join(timeout=2.0)\n"
+        "_t_err.join(timeout=2.0)\n"
+        "if _rc != 0:\n"
+        "    raise RuntimeError(f'Command exited with code {_rc}')\n"
     )
 
 
@@ -204,6 +228,7 @@ class ColabService:
         client: ColabUpstreamClient | None = None,
         state: StateStore | None = None,
         lifecycle: SlotLifecycleManager | None = None,
+        daemon_mode: bool | None = None,
     ) -> None:
         self.settings = Settings.from_env() if settings is None else settings
         self.tokens = TokenManager(self.settings) if tokens is None else tokens
@@ -218,12 +243,65 @@ class ColabService:
             else state
         )
         self.lifecycle = SlotLifecycleManager() if lifecycle is None else lifecycle
+        if daemon_mode is not None:
+            self._daemon_mode = bool(daemon_mode)
+        elif client is not None:
+            self._daemon_mode = False
+        else:
+            env_mode = os.environ.get("COLAB_MCP_DAEMON_MODE", "daemon").strip().lower()
+            self._daemon_mode = env_mode != "inprocess"
         self._slot_locks_guard = threading.Lock()
         self._slot_locks: dict[str, threading.RLock] = {}
 
     def close(self) -> None:
-        """Shut down all background keepalive, Drive refresh, and job watcher threads."""
+        """Shut down in-process lifecycle threads (leaves detached cross-session daemon alive)."""
         self.lifecycle.close()
+
+    def _require_explicit_target(
+        self,
+        args: dict[str, Any],
+        *,
+        action_name: str,
+        allow_runtime: bool = True,
+    ) -> None:
+        if not self.settings.require_slot:
+            return
+        has_slot = bool(str(args.get("slot") or "").strip())
+        has_runtime = allow_runtime and bool(str(args.get("runtime") or "").strip())
+        if has_slot or has_runtime:
+            return
+        suffix = " or 'runtime'" if allow_runtime else ""
+        raise ValueError(
+            f"COLAB_MCP_REQUIRE_SLOT is enabled: {action_name} requires an explicit 'slot'"
+            f"{suffix} to prevent mutating the shared default_slot."
+        )
+
+    def _mutate_slot_lifecycle(
+        self,
+        slot_key: str,
+        mutator: Callable[[dict[str, Any]], None],
+    ) -> None:
+        def _apply(current: dict[str, Any]) -> None:
+            slots = current.get("slots") or {}
+            entry = slots.get(slot_key)
+            if not isinstance(entry, dict):
+                return
+            lc = entry.setdefault("lifecycle", {})
+            if not isinstance(lc, dict):
+                lc = {}
+                entry["lifecycle"] = lc
+            mutator(lc)
+            if not lc:
+                entry.pop("lifecycle", None)
+
+        self.state.update(_apply)
+
+    def _merged_slot_lifecycle(self, slot_name: str, entry: dict[str, Any]) -> dict[str, Any]:
+        merged = describe_persisted_lifecycle(entry)
+        live = self.lifecycle.describe_slot(slot_name)
+        if live:
+            merged.update(live)
+        return merged
 
     def _slot_lock(self, slot_key: str) -> threading.RLock:
         key = slot_key.strip() or "__default__"
@@ -363,10 +441,12 @@ class ColabService:
         now = time.time()
         raw_slots = registry.get("slots") or {}
         enriched_slots: dict[str, Any] = {}
+        to_probe: list[tuple[str, str]] = []
         for slot_name, entry in raw_slots.items():
             if not isinstance(entry, dict):
                 continue
             item = dict(entry)
+            item.pop("lifecycle", None)
             created_at = item.get("created_at")
             if isinstance(created_at, (int, float)):
                 item["uptime_minutes"] = round(max(0.0, (now - float(created_at)) / 60.0), 1)
@@ -384,11 +464,27 @@ class ColabService:
             if is_stale:
                 item["kernel_state"] = "terminated"
             elif include_kernel_state and rt_name:
-                item["kernel_state"] = self._probe_kernel_state(rt_name)
-            lifecycle_info = self.lifecycle.describe_slot(slot_name)
+                to_probe.append((slot_name, rt_name))
+            lifecycle_info = self._merged_slot_lifecycle(slot_name, entry)
             if lifecycle_info:
                 item.update(lifecycle_info)
             enriched_slots[slot_name] = item
+
+        if len(to_probe) == 1:
+            slot_name, rt_name = to_probe[0]
+            enriched_slots[slot_name]["kernel_state"] = self._probe_kernel_state(rt_name)
+        elif len(to_probe) > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(8, len(to_probe)),
+                thread_name_prefix="colab-probe",
+            ) as pool:
+                future_map = {
+                    pool.submit(self._probe_kernel_state, rt_name): slot_name
+                    for slot_name, rt_name in to_probe
+                }
+                for fut, slot_name in future_map.items():
+                    enriched_slots[slot_name]["kernel_state"] = fut.result()
+
         return {
             "default_slot": registry.get("default_slot", ""),
             "slots": enriched_slots,
@@ -419,7 +515,9 @@ class ColabService:
         ses_res = self.client.call_tool("create_session", {"parent": runtime_name}, timeout_s=120)
         session_name = _extract_session(ses_res)
         if not session_name:
-            raise RuntimeError(f"create_session on {runtime_name} failed: {ses_res['text'][:300]}")
+            raise RuntimeError(
+                f"create_session on {runtime_name} failed: {redact_secrets(ses_res['text'][:300])}"
+            )
         return session_name
 
     def _runtime_alive(self, runtime_name: str) -> bool:
@@ -462,17 +560,60 @@ class ColabService:
                 retry_interval_seconds=retry_s,
             )
             if keepalive_minutes is not None:
-                ka = self.lifecycle.set_keepalive(
-                    result["slot"],
-                    result["runtime"],
-                    result["session"],
-                    int(keepalive_minutes),
-                    auto_delete_on_expire=bool(auto_delete_on_expire),
-                    probe_kernel_state=self._probe_kernel_state,
-                    ping_fn=self._ping_session_noop,
-                    delete_fn=lambda s, rt: self._delete_runtime_internal(s, rt),
-                )
-                result["keepalive"] = ka
+                mins = int(keepalive_minutes)
+                if mins < 0 or mins > MAX_KEEPALIVE_MINUTES:
+                    raise ValueError(
+                        f"keepalive_minutes must be between 0 and {MAX_KEEPALIVE_MINUTES}, "
+                        f"got {mins}"
+                    )
+                slot_name = result["slot"]
+                if mins == 0:
+                    self._mutate_slot_lifecycle(slot_name, lambda lc: lc.pop("keepalive", None))
+                    self.lifecycle.cancel_keepalive(slot_name)
+                    result["keepalive"] = {"enabled": False, "keepalive_minutes": 0}
+                else:
+                    deadline_epoch = time.time() + (float(mins) * 60.0)
+                    auto_del = bool(auto_delete_on_expire)
+
+                    def _save_ka(
+                        lc: dict[str, Any],
+                        _mins: int = mins,
+                        _dl: float = deadline_epoch,
+                        _ad: bool = auto_del,
+                    ) -> None:
+                        lc["keepalive"] = {
+                            "minutes": _mins,
+                            "deadline_epoch": _dl,
+                            "auto_delete_on_expire": _ad,
+                            "pings": 0,
+                            "skipped_busy": 0,
+                            "last_ping_at": None,
+                            "last_error": "",
+                        }
+
+                    self._mutate_slot_lifecycle(slot_name, _save_ka)
+                    if self._daemon_mode:
+                        daemon_info = daemon.ensure_daemon_running(self.settings)
+                        result["keepalive"] = {
+                            "enabled": True,
+                            "keepalive_minutes": mins,
+                            "keepalive_until": round(deadline_epoch, 1),
+                            "auto_delete_on_expire": auto_del,
+                            "persistent": True,
+                            "daemon": daemon_info,
+                        }
+                    else:
+                        ka = self.lifecycle.set_keepalive(
+                            slot_name,
+                            result["runtime"],
+                            result["session"],
+                            mins,
+                            auto_delete_on_expire=auto_del,
+                            probe_kernel_state=self._probe_kernel_state,
+                            ping_fn=self._ping_session_noop,
+                            delete_fn=lambda s, rt: self._delete_runtime_internal(s, rt),
+                        )
+                        result["keepalive"] = ka
             return result
 
     def _ensure_runtime_and_session_locked(
@@ -528,7 +669,8 @@ class ColabService:
             session_name = _extract_session(ses_res)
             if not session_name:
                 raise RuntimeError(
-                    f"Failed to create session on {cached_rt}: {ses_res['text'][:300]}"
+                    f"Failed to create session on {cached_rt}: "
+                    f"{redact_secrets(ses_res['text'][:300])}"
                 )
 
             def _set_session(current: dict[str, Any]) -> None:
@@ -541,6 +683,7 @@ class ColabService:
                     current["default_slot"] = slot_key
 
             self.state.update(_set_session)
+            self.lifecycle.update_session(slot_key, session_name)
             return {
                 "ok": True,
                 "slot": slot_key,
@@ -559,11 +702,23 @@ class ColabService:
         chosen_spec: str | None = None
         runtime_name: str | None = None
 
+        ctx = current_call_context()
         while True:
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                raise RequestCancelledError("ensure_runtime wait polling cancelled by client")
             wait_rounds += 1
+            if ctx.progress_cb is not None and wait_timeout_seconds > 0:
+                elapsed = round(time.monotonic() - wait_started, 1)
+                ctx.progress_cb(
+                    min(elapsed, float(wait_timeout_seconds)),
+                    float(wait_timeout_seconds),
+                    f"Polling capacity for {spec} (round {wait_rounds})...",
+                )
             round_attempts: list[dict[str, str]] = []
             round_retryable = False
             for index, cand in enumerate(candidates):
+                if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                    raise RequestCancelledError("ensure_runtime wait polling cancelled by client")
                 try:
                     rt_res = self.client.call_tool(
                         "create_runtime",
@@ -598,7 +753,12 @@ class ColabService:
             if wait_timeout_seconds <= 0 or remaining <= 0 or not round_retryable:
                 break
             jitter = random.uniform(0.85, 1.15)
-            time.sleep(min(remaining, float(retry_interval_seconds) * jitter))
+            sleep_s = min(remaining, float(retry_interval_seconds) * jitter)
+            if ctx.cancel_event is not None:
+                if ctx.cancel_event.wait(sleep_s):
+                    raise RequestCancelledError("ensure_runtime wait polling cancelled by client")
+            else:
+                time.sleep(sleep_s)
 
         if not runtime_name or not chosen_spec:
             waited_note = (
@@ -617,7 +777,9 @@ class ColabService:
         ses_res = self.client.call_tool("create_session", {"parent": runtime_name}, timeout_s=120)
         session_name = _extract_session(ses_res)
         if not session_name:
-            raise RuntimeError(f"create_session on {runtime_name} failed: {ses_res['text'][:400]}")
+            raise RuntimeError(
+                f"create_session on {runtime_name} failed: {redact_secrets(ses_res['text'][:400])}"
+            )
 
         now = time.time()
 
@@ -713,7 +875,7 @@ class ColabService:
                 "ok": not bool(exec_error) and not res["is_error"],
                 "stdout": "".join(stdout_parts),
                 "stderr": "".join(stderr_parts),
-                "result": structured.get("result"),
+                "result": redact_value(structured.get("result"), redact_values),
                 "error": exec_error,
                 "truncated": bool(structured.get("outputTruncated")),
                 "continuations": attempt,
@@ -726,9 +888,19 @@ class ColabService:
     # ------------------------------------------------------------------
 
     def handle_status(self, _args: dict[str, Any]) -> dict[str, Any]:
-        sub = self.client.call_tool("get_subscription", {}, timeout_s=60)
-        specs = self.client.call_tool("list_runtime_specs", {}, timeout_s=60)
-        runtimes = self.client.call_tool("list_runtimes", {}, timeout_s=60)
+        init_fn = getattr(self.client, "ensure_initialized", None)
+        if callable(init_fn):
+            init_fn()
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=3,
+            thread_name_prefix="colab-status",
+        ) as pool:
+            f_sub = pool.submit(self.client.call_tool, "get_subscription", {}, timeout_s=60)
+            f_specs = pool.submit(self.client.call_tool, "list_runtime_specs", {}, timeout_s=60)
+            f_rts = pool.submit(self.client.call_tool, "list_runtimes", {}, timeout_s=60)
+            sub = f_sub.result()
+            specs = f_specs.result()
+            runtimes = f_rts.result()
         raw_active = runtimes["structured"] or runtimes["text"]
         active_names = _extract_active_runtime_names(raw_active)
         return {
@@ -739,6 +911,7 @@ class ColabService:
                 self.state.load(),
                 active_runtime_names=active_names,
             ),
+            "daemon": daemon.get_daemon_status(self.settings),
         }
 
     def _rename_managed_slot(
@@ -780,6 +953,7 @@ class ColabService:
         return out
 
     def handle_ensure_runtime(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="ensure_runtime", allow_runtime=False)
         rename_to_raw = args.get("rename_to")
         if rename_to_raw is not None and str(rename_to_raw).strip():
             slot = args.get("slot")
@@ -807,6 +981,7 @@ class ColabService:
         )
 
     def handle_exec(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="exec", allow_runtime=False)
         raw_code = str(args.get("code", "") or "")
         path_arg = args.get("path")
         command_arg = args.get("command")
@@ -839,37 +1014,40 @@ class ColabService:
 
         spec = str(args.get("spec", "auto")).strip() or "auto"
         slot = args.get("slot")
+        slot_str = str(slot) if slot else None
         keep = bool(args.get("keep", True))
         max_continuations = _validate_continuations(args.get("max_continuations", 6))
 
-        ensured = self.ensure_runtime_and_session(
-            spec=spec,
-            new_session=False,
-            slot=str(slot) if slot else None,
-        )
-        runtime_name = ensured["runtime"]
-        session_name = ensured["session"]
-        slot_key = ensured["slot"]
+        with self._slot_lock(self._resolve_lock_key(slot_str, spec)):
+            ensured = self.ensure_runtime_and_session(
+                spec=spec,
+                new_session=False,
+                slot=slot_str,
+            )
+            runtime_name = ensured["runtime"]
+            session_name = ensured["session"]
+            slot_key = ensured["slot"]
 
-        exec_res = self.execute_in_session(
-            session_name,
-            code,
-            max_continuations=max_continuations,
-        )
-        exec_res.update(
-            {
-                "slot": slot_key,
-                "runtime": runtime_name,
-                "session": session_name,
-                "spec": ensured["spec"],
-                "kept": keep,
-            }
-        )
-        if not keep:
-            self._delete_runtime_internal(slot_key, runtime_name)
-        return exec_res
+            exec_res = self.execute_in_session(
+                session_name,
+                code,
+                max_continuations=max_continuations,
+            )
+            exec_res.update(
+                {
+                    "slot": slot_key,
+                    "runtime": runtime_name,
+                    "session": session_name,
+                    "spec": ensured["spec"],
+                    "kept": keep,
+                }
+            )
+            if not keep:
+                self._delete_runtime_internal(slot_key, runtime_name)
+            return exec_res
 
     def handle_upload(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="upload", allow_runtime=True)
         slot = args.get("slot")
         slot_str = str(slot) if slot else None
         runtime_name = resolve_runtime_name(self.state, args.get("runtime"), slot_str)
@@ -880,6 +1058,9 @@ class ColabService:
         concurrency = int(args.get("concurrency", 4) or 4)
         raw_exclude = args.get("exclude")
         exclude = [str(p) for p in raw_exclude] if raw_exclude is not None else None
+        use_default_raw = args.get("use_default_excludes")
+        use_defaults = None if use_default_raw is None else bool(use_default_raw)
+        ctx = current_call_context()
         src = Path(local_path).expanduser().resolve()
         if src.is_dir():
             if pack:
@@ -889,20 +1070,34 @@ class ColabService:
                     remote_path,
                     slot=slot_str,
                     exclude=exclude,
+                    use_default_excludes=use_defaults,
                 )
             if not recursive:
                 raise ValueError(
                     f"{src} is a directory; pass recursive=true (or pack=true) to upload"
                 )
+            up_kwargs: dict[str, Any] = {"exclude": exclude, "concurrency": concurrency}
+            if use_defaults is not None:
+                up_kwargs["use_default_excludes"] = use_defaults
+            if ctx.progress_cb is not None:
+                up_kwargs["progress_cb"] = ctx.progress_cb
+            if ctx.cancel_event is not None:
+                up_kwargs["cancel_event"] = ctx.cancel_event
             return jupyter.upload_directory(
                 self.client,
                 runtime_name,
                 local_path,
                 remote_path,
-                exclude=exclude,
-                concurrency=concurrency,
+                **up_kwargs,
             )
-        return jupyter.upload_file(self.client, runtime_name, local_path, remote_path)
+        file_kwargs: dict[str, Any] = {}
+        if ctx.progress_cb is not None:
+            file_kwargs["progress_cb"] = ctx.progress_cb
+        if ctx.cancel_event is not None:
+            file_kwargs["cancel_event"] = ctx.cancel_event
+        return jupyter.upload_file(
+            self.client, runtime_name, local_path, remote_path, **file_kwargs
+        )
 
     def _upload_directory_packed(
         self,
@@ -912,9 +1107,13 @@ class ColabService:
         *,
         slot: str | None,
         exclude: list[str] | None,
+        use_default_excludes: bool | None = None,
     ) -> dict[str, Any]:
+        pack_kwargs: dict[str, Any] = {"exclude": exclude}
+        if use_default_excludes is not None:
+            pack_kwargs["use_default_excludes"] = use_default_excludes
         archive_path, files_count, skipped_count, raw_bytes = jupyter.pack_directory_tar_gz(
-            local_path, exclude=exclude
+            local_path, **pack_kwargs
         )
         remote_tar = f"/tmp/.colab_pack_{py_secrets.token_hex(6)}.tar.gz"
         try:
@@ -946,20 +1145,91 @@ class ColabService:
             "archive_bytes": archive_bytes,
         }
 
+    def _download_directory_packed(
+        self,
+        runtime_name: str,
+        remote_path: str,
+        local_path: str,
+        *,
+        slot: str | None,
+    ) -> dict[str, Any]:
+        import tempfile
+
+        remote_tar = f"/tmp/.colab_dlpack_{py_secrets.token_hex(6)}.tar.gz"
+        with self._slot_lock(slot or runtime_name):
+            if self._probe_kernel_state(runtime_name) == "busy":
+                raise RuntimeError(
+                    f"Main Jupyter kernel on {runtime_name} is currently busy; cannot pack "
+                    "directory on Colab. Use pack=false for non-blocking REST download."
+                )
+            session_name = self._resolve_session_for_runtime(runtime_name, slot=slot)
+            pack_code = jupyter.build_pack_tar_code(remote_path, remote_tar)
+            exec_res = self.execute_in_session(session_name, pack_code, max_continuations=1)
+        if not exec_res["ok"]:
+            detail = exec_res["stderr"] or exec_res["error"] or "tar pack failed"
+            raise RuntimeError(f"Failed to pack remote path on {runtime_name}: {detail}")
+        meta: dict[str, Any] = {}
+        with contextlib.suppress(json.JSONDecodeError):
+            meta = json.loads(exec_res["stdout"].strip())
+
+        fd, tmp_name = tempfile.mkstemp(prefix="colab-dlpack-", suffix=".tar.gz")
+        os.close(fd)
+        local_tar = Path(tmp_name)
+        try:
+            jupyter.download_file(self.client, runtime_name, remote_tar, str(local_tar))
+            archive_bytes = int(meta.get("archive_bytes") or local_tar.stat().st_size)
+            files_count = jupyter.unpack_tar_gz_safe(local_tar, Path(local_path).expanduser())
+        finally:
+            local_tar.unlink(missing_ok=True)
+            with contextlib.suppress(Exception):
+                jupyter.delete_remote_file(self.client, runtime_name, remote_tar)
+
+        rel_src = jupyter.normalize_remote_path(remote_path)
+        return {
+            "ok": True,
+            "via": "tar.gz",
+            "remote_path": f"/{rel_src}",
+            "local_path": str(Path(local_path).expanduser().resolve()),
+            "files": int(meta.get("files", files_count)),
+            "bytes": int(meta.get("raw_bytes", archive_bytes)),
+            "archive_bytes": archive_bytes,
+        }
+
     def handle_download(self, args: dict[str, Any]) -> dict[str, Any]:
-        runtime_name = resolve_runtime_name(self.state, args.get("runtime"), args.get("slot"))
+        self._require_explicit_target(args, action_name="download", allow_runtime=True)
+        slot = args.get("slot")
+        slot_str = str(slot) if slot else None
+        runtime_name = resolve_runtime_name(self.state, args.get("runtime"), slot_str)
         remote_path = str(args["remote_path"])
         local_path = str(args["local_path"])
         concurrency = int(args.get("concurrency", 4) or 4)
+        ctx = current_call_context()
+        if bool(args.get("pack", False)):
+            return self._download_directory_packed(
+                runtime_name,
+                remote_path,
+                local_path,
+                slot=slot_str,
+            )
         if bool(args.get("recursive", False)):
+            dl_kwargs: dict[str, Any] = {"concurrency": concurrency}
+            if ctx.progress_cb is not None:
+                dl_kwargs["progress_cb"] = ctx.progress_cb
+            if ctx.cancel_event is not None:
+                dl_kwargs["cancel_event"] = ctx.cancel_event
             return jupyter.download_directory(
                 self.client,
                 runtime_name,
                 remote_path,
                 local_path,
-                concurrency=concurrency,
+                **dl_kwargs,
             )
-        return jupyter.download_file(self.client, runtime_name, remote_path, local_path)
+        f_kwargs: dict[str, Any] = {}
+        if ctx.progress_cb is not None:
+            f_kwargs["progress_cb"] = ctx.progress_cb
+        if ctx.cancel_event is not None:
+            f_kwargs["cancel_event"] = ctx.cancel_event
+        return jupyter.download_file(self.client, runtime_name, remote_path, local_path, **f_kwargs)
 
     def handle_inspect(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "kernel")).strip().lower() or "kernel"
@@ -1013,6 +1283,7 @@ class ColabService:
     def handle_job(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip().lower()
         if action == "start":
+            self._require_explicit_target(args, action_name="job(start)", allow_runtime=False)
             raw_code = str(args.get("code", "") or "")
             path_arg = args.get("path")
             command_arg = args.get("command")
@@ -1073,18 +1344,41 @@ class ColabService:
             meta: dict[str, Any] = {}
             with contextlib.suppress(json.JSONDecodeError):
                 meta = json.loads(exec_res["stdout"].strip())
+            if meta.get("startup_error"):
+                raise RuntimeError(
+                    f"Failed to start detached job {job_id!r}: {meta['startup_error']}"
+                )
             resolved_job_id = str(meta.get("job_id") or job_id)
             if delete_on_exit:
-                self.lifecycle.watch_job_exit_delete(
-                    ensured["slot"],
-                    ensured["runtime"],
-                    resolved_job_id,
-                    policy=delete_policy,
-                    poll_status_fn=lambda rt, jid: jobs.get_job_status(
-                        self.client, rt, jid, tail_bytes=0
-                    ),
-                    delete_fn=lambda s, rt: self._delete_runtime_internal(s, rt),
-                )
+
+                def _save_jw(
+                    lc: dict[str, Any],
+                    _jid: str = resolved_job_id,
+                    _pol: str = delete_policy,
+                ) -> None:
+                    jw = lc.setdefault("job_watches", {})
+                    if isinstance(jw, dict):
+                        jw[_jid] = {
+                            "policy": _pol,
+                            "last_status": str(meta.get("status", "running")),
+                            "last_poll_at": None,
+                            "missing_count": 0,
+                        }
+
+                self._mutate_slot_lifecycle(ensured["slot"], _save_jw)
+                if self._daemon_mode:
+                    daemon.ensure_daemon_running(self.settings)
+                else:
+                    self.lifecycle.watch_job_exit_delete(
+                        ensured["slot"],
+                        ensured["runtime"],
+                        resolved_job_id,
+                        policy=delete_policy,
+                        poll_status_fn=lambda rt, jid: jobs.get_job_status(
+                            self.client, rt, jid, tail_bytes=0
+                        ),
+                        delete_fn=lambda s, rt: self._delete_runtime_internal(s, rt),
+                    )
             meta.update(
                 {
                     "ok": True,
@@ -1104,6 +1398,7 @@ class ColabService:
             tail_bytes = int(args.get("tail_bytes", 4096) or 4096)
             return self._list_jobs_all_slots(tail_lines=tail_lines, tail_bytes=tail_bytes)
 
+        self._require_explicit_target(args, action_name=f"job({action})", allow_runtime=True)
         runtime_name = resolve_runtime_name(self.state, args.get("runtime"), args.get("slot"))
         if action == "list":
             tail_lines = int(args.get("tail_lines", 0) or 0)
@@ -1161,6 +1456,51 @@ class ColabService:
                         break
             if not slot_key:
                 slot_key = runtime_name
+            if delete_policy == "never":
+
+                def _rm_jw(lc: dict[str, Any], _jid: str = job_id) -> None:
+                    jw = lc.get("job_watches")
+                    if isinstance(jw, dict):
+                        jw.pop(_jid, None)
+                        if not jw:
+                            lc.pop("job_watches", None)
+
+                self._mutate_slot_lifecycle(slot_key, _rm_jw)
+                self.lifecycle.cancel_job_watch(slot=slot_key, runtime=runtime_name, job_id=job_id)
+                return {
+                    "ok": True,
+                    "job_id": job_id,
+                    "slot": slot_key,
+                    "runtime": runtime_name,
+                    "delete_runtime_on": "never",
+                    "delete_runtime_on_exit": False,
+                }
+
+            def _set_jw(
+                lc: dict[str, Any],
+                _jid: str = job_id,
+                _pol: str = delete_policy,
+            ) -> None:
+                jw = lc.setdefault("job_watches", {})
+                if isinstance(jw, dict):
+                    jw[_jid] = {
+                        "policy": _pol,
+                        "last_status": "running",
+                        "last_poll_at": None,
+                        "missing_count": 0,
+                    }
+
+            self._mutate_slot_lifecycle(slot_key, _set_jw)
+            if self._daemon_mode:
+                daemon.ensure_daemon_running(self.settings)
+                return {
+                    "ok": True,
+                    "job_id": job_id,
+                    "slot": slot_key,
+                    "runtime": runtime_name,
+                    "delete_runtime_on": delete_policy,
+                    "delete_runtime_on_exit": True,
+                }
             watch_res = self.lifecycle.watch_job_exit_delete(
                 slot_key,
                 runtime_name,
@@ -1190,6 +1530,26 @@ class ColabService:
                     runtime=runtime_name,
                     job_id=job_id,
                 )
+                reg_k = self.state.load()
+                for sk, sv in (reg_k.get("slots") or {}).items():
+                    if isinstance(sv, dict) and sv.get("runtime") == runtime_name:
+                        removed_flag: list[bool] = []
+
+                        def _rm_persisted(
+                            lc: dict[str, Any],
+                            _jid: str = job_id,
+                            _rf: list[bool] = removed_flag,
+                        ) -> None:
+                            jw = lc.get("job_watches")
+                            if isinstance(jw, dict) and _jid in jw:
+                                jw.pop(_jid, None)
+                                _rf.append(True)
+                                if not jw:
+                                    lc.pop("job_watches", None)
+
+                        self._mutate_slot_lifecycle(sk, _rm_persisted)
+                        if removed_flag and job_id not in canceled_watches:
+                            canceled_watches.append(job_id)
             with self._slot_lock(slot_str or runtime_name):
                 if self._probe_kernel_state(runtime_name) == "busy":
                     raise RuntimeError(
@@ -1242,7 +1602,7 @@ class ColabService:
             }
             if isinstance(created_at, (int, float)):
                 base["uptime_minutes"] = round(max(0.0, (now - float(created_at)) / 60.0), 1)
-            lifecycle_info = self.lifecycle.describe_slot(slot_name)
+            lifecycle_info = self._merged_slot_lifecycle(slot_name, entry)
             if lifecycle_info:
                 base.update(lifecycle_info)
             if active_names is not None and rt_name not in active_names:
@@ -1285,6 +1645,7 @@ class ColabService:
         return {"ok": True, "all_slots": True, "slots": slots_out}
 
     def handle_connect_drive(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="connect_drive", allow_runtime=False)
         min_ttl_raw = args.get("min_ttl_seconds")
         min_ttl_seconds = (
             drive.DEFAULT_MIN_TOKEN_TTL_S if min_ttl_raw is None else max(0, int(min_ttl_raw))
@@ -1347,18 +1708,62 @@ class ColabService:
         if quota_text:
             out["drive_quota"] = quota_text
         if auto_refresh_minutes is not None:
-            out["auto_refresh"] = self.lifecycle.set_drive_auto_refresh(
-                ensured["slot"],
-                ensured["runtime"],
-                ensured["session"],
-                auto_refresh_minutes,
-                min_ttl_seconds=min_ttl_seconds,
-                probe_kernel_state=self._probe_kernel_state,
-                refresh_fn=self._background_drive_refresh,
-            )
+            mins = int(auto_refresh_minutes)
+            if mins == 0:
+                self._mutate_slot_lifecycle(
+                    ensured["slot"],
+                    lambda lc: lc.pop("drive_auto_refresh", None),
+                )
+                self.lifecycle.cancel_drive_auto_refresh(ensured["slot"])
+                out["auto_refresh"] = {"enabled": False, "auto_refresh_minutes": 0}
+            elif mins < MIN_DRIVE_AUTO_REFRESH_MINUTES or mins > MAX_DRIVE_AUTO_REFRESH_MINUTES:
+                raise ValueError(
+                    f"auto_refresh_minutes must be 0 or between {MIN_DRIVE_AUTO_REFRESH_MINUTES} "
+                    f"and {MAX_DRIVE_AUTO_REFRESH_MINUTES}, got {mins}"
+                )
+            else:
+                next_at = time.time() + (float(mins) * 60.0)
+
+                def _save_dr(
+                    lc: dict[str, Any],
+                    _mins: int = mins,
+                    _ttl: int = min_ttl_seconds,
+                    _next: float = next_at,
+                    _exp: str = tok.expiry,
+                ) -> None:
+                    lc["drive_auto_refresh"] = {
+                        "every_minutes": _mins,
+                        "min_ttl_seconds": _ttl,
+                        "next_refresh_at": _next,
+                        "refreshes": 0,
+                        "last_refresh_at": time.time(),
+                        "last_token_expiry": _exp,
+                        "last_error": "",
+                    }
+
+                self._mutate_slot_lifecycle(ensured["slot"], _save_dr)
+                if self._daemon_mode:
+                    daemon_info = daemon.ensure_daemon_running(self.settings)
+                    out["auto_refresh"] = {
+                        "enabled": True,
+                        "auto_refresh_minutes": mins,
+                        "persistent": True,
+                        "daemon": daemon_info,
+                    }
+                else:
+                    out["auto_refresh"] = self.lifecycle.set_drive_auto_refresh(
+                        ensured["slot"],
+                        ensured["runtime"],
+                        ensured["session"],
+                        mins,
+                        min_ttl_seconds=min_ttl_seconds,
+                        probe_kernel_state=self._probe_kernel_state,
+                        refresh_fn=self._background_drive_refresh,
+                    )
         return out
 
     def handle_inject_secret(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="inject_secret", allow_runtime=False)
         env_name, secret_value = secrets.resolve_allowlisted_secret(str(args.get("name", "")))
         spec = str(args.get("spec", "auto")).strip() or "auto"
         slot = args.get("slot")
@@ -1369,6 +1774,12 @@ class ColabService:
                 new_session=False,
                 slot=slot_str,
             )
+            if self._probe_kernel_state(ensured["runtime"]) == "busy":
+                raise RuntimeError(
+                    f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot "
+                    "inject secret into a blocked kernel. Use `job` for long tasks or wait "
+                    "until the kernel is idle."
+                )
             inject_code = secrets.build_secret_inject_code(env_name, secret_value)
             exec_res = self.execute_in_session(
                 ensured["session"],
@@ -1418,6 +1829,7 @@ class ColabService:
         return out
 
     def handle_delete(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_explicit_target(args, action_name="delete", allow_runtime=True)
         target = args.get("runtime")
         slot = args.get("slot")
         slot_str = str(slot) if slot else None
