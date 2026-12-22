@@ -14,7 +14,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `colab-headless-mcp ...` or invoke MCP tool `colab_...`
+        1. Run `colab-headless-mcp ...` or invoke MCP tool `ensure_runtime` / `job`
         2. Observe error
     validations:
       required: true
@@ -23,7 +23,7 @@ body:
     attributes:
       label: Environment
       description: OS, Python version, `colab-headless-mcp --version`, MCP client (Claude Code, Cursor, etc.)
-      placeholder: "Ubuntu 24.04 / Python 3.12 / v0.4.0 / Claude Code"
+      placeholder: "Ubuntu 24.04 / Python 3.12 / v0.7.0 / Claude Code"
     validations:
       required: true
   - type: textarea

@@ -3,7 +3,7 @@
 [![CI](https://github.com/hslisten/colab-headless-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hslisten/colab-headless-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hslisten/colab-headless-mcp)](https://github.com/hslisten/colab-headless-mcp/releases)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 **Turn Google Colab GPU/TPU/CPU runtimes into a scriptable, multi-slot cloud workstation for any stdio MCP client — no browser tab, Chrome extension, or third-party dependencies.**
@@ -11,21 +11,21 @@
 Works with **Claude Code**, **Cursor**, **Windsurf**, **Codex**, **Antigravity**, and any other stdio MCP host, plus a standalone CLI.
 
 - **Headless & zero dependencies**: pure Python 3.10+ stdlib talking directly to `colaboratory.googleapis.com/mcp` and Google OAuth 2.0 / Drive v3 REST APIs (SSH/container friendly).
-- **Minimum-spec orchestration & cost guardrails**: named parallel slots, capacity wait-polling (`gpu_h100,gpu_a100_highmem`), bounded idle keepalive, and automatic VM deletion on expire or job exit.
-- **Autonomous detached jobs with live telemetry**: run Python or shell jobs immune to proxy drops, with non-blocking GPU/RAM/`/tmp` telemetry, incremental log streaming, and `post_command` backup hooks.
-- **Credential isolation & native Drive v3 API**: OAuth `refresh_token` and allowlisted secrets never leave localhost (`0600`); `connect_drive` stages a 1-hour short-lived `access_token` in RAM-only `/dev/shm` with background hot-refresh and deploys the pure-Python `colab_drive` REST module into Colab.
+- **Cross-session persistent lifecycle daemon**: bounded idle keepalive, 45-min Drive token hot-refresh, and retry-backed job-exit auto-delete persist in `colab_runtime_state.json` and run inside an on-demand detached single-instance daemon (`colab-headless-mcp daemon`) — surviving MCP reconnects, IDE restarts, and one-shot CLI invocations, then exiting automatically once no policies remain.
+- **Autonomous detached jobs with live telemetry**: run Python or shell jobs immune to proxy drops, with race-free `kill` (`post_command` & graceful `SIGTERM` handling), startup failure diagnostics, duplicate `job_id` guards, non-blocking GPU/RAM/`/tmp` telemetry, incremental log streaming, and `post_command` backup hooks.
+- **Credential isolation & native Drive v3 API**: OAuth `refresh_token` and allowlisted secrets never leave localhost (`0600` files in a `0700` dir on POSIX); `connect_drive` stages a 1-hour short-lived `access_token` in RAM-only `/dev/shm` and deploys `colab_drive` (thread-local connection pooling, `read_bytes`/`cat`, `delete`/`rm`, `upload_dir`, recursive `download_dir`, MD5 verification, and resumable `308 Range` uploads).
 
 ---
 
 ## See It in Action
 
-Provision an H100/A100 (waiting for capacity without downgrading), pack & sync a repo in ~2 s, connect Google Drive with 45-min background token refresh, launch a detached training job with automatic artifact backup and VM cleanup, and inspect GPU telemetry live without blocking the kernel:
+Provision an H100/A100 (polling for capacity without downgrading), pack & sync a repo (automatically pruning `target/`, `.git/`, `.env*`, and local secrets), connect Google Drive with persistent 45-min token refresh, launch a detached training job with automatic artifact backup and retry-backed VM cleanup, and inspect GPU telemetry live without blocking the kernel:
 
 ```bash
 # 1. Poll up to 5 min for H100 or A100 HighMem
 colab-headless-mcp ensure --slot train --spec gpu_h100,gpu_a100_highmem --wait-timeout 300
 
-# 2. Pack & sync local code as a single .tar.gz + connect Google Drive (auto-refresh every 45m)
+# 2. Pack & sync local code as a single .tar.gz + connect Drive (auto-refresh runs in detached daemon)
 colab-headless-mcp upload --slot train --local ./src --remote /tmp/work/src --pack
 colab-headless-mcp connect-drive --slot train --auto-refresh 45
 
@@ -36,14 +36,22 @@ colab-headless-mcp job start --slot train --job-id run-01 \
   --delete-runtime-on-exit
 ```
 
-Inside your Colab Python scripts, import `colab_drive` directly (gentle `25 MiB/s` default throttling, `.part` atomic downloads with `Content-Length` verification, 16 MiB resumable uploads, and automatic `401` token re-read):
+> **Cross-session persistence**: `--keepalive`, `--auto-refresh`, `--delete-runtime-on*`, and `job watch` persist in `colab_runtime_state.json` and automatically spawn an on-demand background `daemon` process (view with `colab-headless-mcp daemon status` or stop with `colab-headless-mcp daemon stop`). Policies stay visible across all MCP sessions and CLI calls and continue running after CLI exit or MCP reconnect.
+
+Inside your Colab Python scripts, import `colab_drive` directly (gentle `25 MiB/s` default throttling, `.part` atomic downloads with `Content-Length` verification, optional MD5 checks, 16 MiB resumable uploads with `308 Range` reconciliation, and automatic `401` token re-read):
 
 ```python
 import colab_drive
 
-colab_drive.download_dir("datasets/train", "/tmp/work/train", suffix=".parquet", max_mb_s=25.0)
+colab_drive.download_dir(
+    "datasets/train", "/tmp/work/train", suffix=".parquet", recursive=True, verify_md5=True
+)
+manifest = colab_drive.read_bytes("datasets/manifest.json")
 # ... train on local NVMe /tmp/work ...
-colab_drive.upload("/tmp/checkpoints/best.pt", "runs/run-01")
+colab_drive.upload_dir(
+    "/tmp/checkpoints/bundle", "runs/run-01/bundle", skip_existing=True, verify_md5=True
+)
+colab_drive.delete("runs/old/tmp.tar.gz", missing_ok=True)
 ```
 
 Non-blocking `job(action="status")` snapshot while training runs:
@@ -69,14 +77,29 @@ Non-blocking `job(action="status")` snapshot while training runs:
 
 ---
 
+## Prerequisites
+
+- **Python 3.10+** (tested on Ubuntu, macOS, and Windows across Python 3.10–3.13).
+- A **Google account** and a **Google Cloud project** (used only to host your personal OAuth 2.0 Desktop client and quota header).
+- **Colab tier note**: Free accounts generally have access to `cpu` and `gpu_t4`; `gpu_l4`, `gpu_a100*`, `gpu_h100`, `gpu_g4`, and TPU specs require Colab Pro / Pro+ / Pay-as-you-go compute units.
+
+---
+
 ## Quickstart (3 Steps)
 
 ### 1. Install
 
 ```bash
+# Latest main
 uv tool install git+https://github.com/hslisten/colab-headless-mcp.git
-# or: pip install git+https://github.com/hslisten/colab-headless-mcp.git
+# Pinned release tag (recommended for reproducible setups)
+uv tool install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0
+# Upgrade later
+uv tool install --upgrade git+https://github.com/hslisten/colab-headless-mcp.git
+# or: pip install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0
 ```
+
+> **Upgrading from `v0.5.x`?** `v0.6.0+` removed `rclone` and replaced `bootstrap_drive` / `bootstrap-drive` with native Google OAuth 2.0 + Drive v3 REST (`colab-headless-mcp auth-drive` + `connect_drive` / `colab_drive`). Run `auth-drive` once after upgrading.
 
 ### 2. One-Time Google OAuth Setup
 
@@ -86,6 +109,7 @@ uv tool install git+https://github.com/hslisten/colab-headless-mcp.git
 
 ```bash
 # Authorize Colab runtimes (stores 0600 credentials at ~/.config/colab-headless-mcp/colab_oauth.json)
+# --project is optional when client_secret.json already includes project_id; add --manual on headless SSH/containers.
 colab-headless-mcp auth \
   --client-secret ~/Downloads/client_secret.json \
   --project <YOUR_GCP_PROJECT_ID>
@@ -94,6 +118,12 @@ colab-headless-mcp auth \
 colab-headless-mcp auth-drive
 # Or pass --client-secret ~/Downloads/client_secret.json explicitly; add --manual on headless SSH/containers.
 ```
+
+> **What to expect on first login**: Because your self-created OAuth app is unverified, Google shows a **"Google hasn't verified this app"** warning — click **Advanced → Go to \<your app name\> (unsafe)** to approve your own client.
+>
+> **OAuth scopes requested** (transparent disclosure):
+> - `auth` (Colab): `colaboratory`, `cloud-platform`, `openid`, `userinfo.email`
+> - `auth-drive` (optional Drive staging): `https://www.googleapis.com/auth/drive` (full Drive read/write so `colab_drive` can access existing datasets and folders, not just app-created files)
 
 *(Already using `gcloud` ADC with `colaboratory` scope? Run `colab-headless-mcp auth --set-project <PROJECT_ID>`.)*
 
@@ -113,7 +143,7 @@ colab-headless-mcp auth-drive
 }
 ```
 
-*(Zero-install alternative: set `"command": "uvx"` and `"args": ["--from", "git+https://github.com/hslisten/colab-headless-mcp.git", "colab-headless-mcp", "serve"]`.)*
+*(Zero-install alternative: set `"command": "uvx"` and `"args": ["--from", "git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0", "colab-headless-mcp", "serve"]`. Sharing one config directory across multiple projects? Add `"COLAB_MCP_REQUIRE_SLOT": "1"` to prevent accidental operations on the global `default_slot`.)*
 
 ---
 
@@ -124,16 +154,18 @@ Google's official [`googlecolab/colab-mcp`](https://github.com/googlecolab/colab
 | | Official `googlecolab/colab-mcp` | `colab-headless-mcp` |
 |---|---|---|
 | **Browser / Extension** | Required | **None** (direct OAuth PKCE; SSH `--manual` supported) |
-| **MCP Compatibility** | Needs `notifications/tools/list_changed` | **Any stdio MCP client** (static `tools/list`, concurrent dispatch) |
-| **Hardware & Parallelism** | Single notebook | **Named multi-slot registry**, minimum-spec polling, bounded keepalive |
-| **Long Jobs (>10 min)** | Single request window | **Detached supervisor** + live GPU/RAM/disk telemetry + `post_command` + auto-delete |
-| **Non-Blocking Ops** | — | **Jupyter REST** kernel status, `ls`, Range `tail`/`offset`, `interrupt`/`restart` |
-| **Large Data & Secrets** | Notebook / Drive FUSE | **Concurrent / `.tar.gz` transfer**, native Drive v3 REST (`colab_drive`) with RAM-only `/dev/shm` auto-refresh, allowlisted secrets |
+| **MCP Compatibility** | Needs `notifications/tools/list_changed` | **Any stdio MCP client** (static `tools/list`, concurrent dispatch, progress & cancellation) |
+| **Hardware & Parallelism** | Single notebook | **Named multi-slot registry**, minimum-spec polling, cross-session daemon keepalive |
+| **Long Jobs (>10 min)** | Single request window | **Detached supervisor** + live GPU/RAM/disk telemetry + `post_command` + retry-backed auto-delete |
+| **Non-Blocking Ops** | — | **Jupyter REST** kernel status, `ls`, Range `tail`/`offset`, `interrupt`/`restart`, 401 JWT refresh |
+| **Large Data & Secrets** | Notebook / Drive FUSE | **Concurrent / `.tar.gz` pack upload & download**, native Drive v3 REST (`colab_drive`), allowlisted secrets |
 
 ```text
-MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Google Colab MCP API
-                              ├──► Jupyter REST (chunked/concurrent I/O, inspect, job logs/telemetry)
-                              └──► RAM-only /dev/shm/.colab_drive_token.json ──► colab_drive (Drive v3 REST)
+MCP Clients (A, B, ...) ──stdio──► colab-headless-mcp ──OAuth PKCE──► Google Colab MCP API
+CLI (one-shot)          ─────────►         │
+                                           ├──► colab_runtime_state.json ◄──► detached daemon (keepalive / refresh / auto-delete)
+                                           ├──► Jupyter REST (chunked/concurrent I/O, pack/unpack, inspect, job logs/telemetry)
+                                           └──► RAM-only /dev/shm/.colab_drive_token.json ──► colab_drive (Drive v3 REST)
 ```
 
 ---
@@ -144,32 +176,46 @@ MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Goo
 
 | Tool | Role |
 |---|---|
-| `status` | Subscription tier, eligible hardware specs, sanitized active runtimes, and slot/keepalive/refresh state |
-| `ensure_runtime` | Provision/reuse a named slot with priority fallback, `wait_timeout_seconds` polling, bounded `keepalive_minutes`, or `rename_to` / `swap` |
-| `exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or shell `command` with 240 s auto-continuing windows |
-| `job` | Detached Python/shell jobs (`start` with `post_command` & `delete_runtime_on`, `status` + telemetry, `logs`, concurrent `list` / `all_slots` + `tail_lines`, `kill` with `keep_runtime=true`, `watch`) |
-| `inspect` | Non-blocking Jupyter REST inspection & rescue (`kernel`, `ls`, `tail`/`offset`, `interrupt`, `restart`) |
-| `upload` | Chunked file upload, concurrent recursive directory upload, or single-shot `.tar.gz` sync (`pack=true`) |
-| `download` | Atomic streaming file download or concurrent recursive directory download |
-| `connect_drive` | Mint a short-lived (~1 h) Drive token locally, stage it into RAM-only `/dev/shm` (`0600`) with optional `auto_refresh_minutes`, and deploy `colab_drive` (Google Drive v3 REST) into Colab |
-| `inject_secret` | Inject an operator-allowlisted local secret (`0600` file or env var) into Colab kernel RAM |
-| `list` | Fast runtime/slot inventory with stale detection and optional `prune_stale=true` |
-| `delete` | Destroy a runtime immediately and stop all background keepalive/refresh/job watchers |
+| `status` | Subscription tier, eligible specs, sanitized active runtimes (concurrently fetched), slot/lifecycle diagnostics, and daemon status |
+| `ensure_runtime` | Provision/reuse a named slot with priority fallback, `wait_timeout_seconds` polling (with MCP progress/cancel), persistent `keepalive_minutes`, or `rename_to` / `swap` |
+| `exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or streaming shell `command` with 240 s auto-continuing windows and per-slot locking |
+| `job` | Detached Python/shell jobs (`start` with duplicate guard, startup diagnostics, `post_command` & `delete_runtime_on`, `status` + telemetry, `logs`, concurrent `list` / `all_slots` + `tail_lines`, race-free `kill` with `keep_runtime=true`, `watch`) |
+| `inspect` | Non-blocking Jupyter REST inspection & rescue (`kernel`, `ls`, `tail`/`offset`, `interrupt`, `restart`) with auto proxy-JWT refresh |
+| `upload` | Chunked file upload, concurrent recursive directory upload (`os.walk` pruning + secret/artifact default excludes, `use_default_excludes`), or `.tar.gz` sync (`pack=true`) |
+| `download` | Atomic streaming download (`Content-Length` verified), concurrent recursive directory download, or remote `.tar.gz` sync (`pack=true`) |
+| `connect_drive` | Mint a short-lived (~1 h) Drive token locally, stage it into RAM-only `/dev/shm` (`0600`) with persistent `auto_refresh_minutes`, and deploy `colab_drive` (Drive v3 REST) into Colab |
+| `inject_secret` | Inject an operator-allowlisted local secret (`0600` file or env var) into idle Colab kernel RAM |
+| `list` | Fast runtime/slot inventory with stale detection, persisted lifecycle visibility, and optional `prune_stale=true` |
+| `delete` | Destroy a runtime immediately (idempotent with retries) and stop all keepalive/refresh/job watchers |
+
+> **AI Agent Skill included**: copy or link [`skills/colab-workflow/SKILL.md`](skills/colab-workflow/SKILL.md) into your agent host (Claude Code, Codex, Antigravity, etc.) for best-practice offloading workflows covering right-sized GPU/CPU selection, Drive NVMe staging, detached training, and cost hygiene.
 
 ---
 
-## Reference (Native Drive API, Env Vars & CLI)
+## Reference (Hardware Specs, Native Drive API, Env Vars & CLI)
+
+<details>
+<summary><strong>Hardware Specs & Fallback Aliases</strong></summary>
+
+| Alias | Expands To |
+|---|---|
+| `auto` / `gpu_best` | `gpu_h100, gpu_a100_highmem, gpu_a100, gpu_g4, gpu_l4, gpu_t4_highmem, gpu_t4` *(filtered by account eligibility)* |
+| `tpu_best` | `tpu_v6e1, tpu_v5e1` |
+| `cpu_best` | `cpu_highmem, cpu` |
+
+Individual specs: `gpu_h100`, `gpu_a100_highmem`, `gpu_a100`, `gpu_g4`, `gpu_l4`, `gpu_t4_highmem`, `gpu_t4`, `tpu_v6e1`, `tpu_v5e1`, `cpu_highmem`, `cpu`.
+
+</details>
 
 <details>
 <summary><strong>Native Google Drive Staging (<code>colab_drive</code>)</strong></summary>
 
 1. Run `colab-headless-mcp auth-drive` once locally (stores `0600` OAuth credentials at `~/.config/colab-headless-mcp/drive_token.json`).
 2. Call `connect_drive(slot="train", auto_refresh_minutes=45)` — mints a short-lived (~1 h) `access_token` locally via `https://oauth2.googleapis.com/token`, writes `/dev/shm/.colab_drive_token.json` (`0600`, zero `refresh_token`/`client_secret`), and installs the pure-Python `colab_drive` module into Colab's `site-packages`.
-3. Use `colab_drive` from Python (`about()`, `ls()`, `exists()`, `mkdir()`, `download()`, `download_dir()`, `upload()`) or shell (`python -m colab_drive upload|download|download-dir|ls|about ...`):
-   - **Gentle throttling by default**: `max_mb_s=25.0`, `workers=1` to prevent sudden bandwidth spikes on Colab.
-   - **Crash-safe atomic downloads**: writes to `.part` temp files, verifies `Content-Length` and Drive metadata size, then atomically renames (`os.replace`); `download_dir` skips already-complete local files automatically.
-   - **Resumable uploads**: uses official `uploadType=resumable` in 16 MiB chunks, updating existing files in-place (`PATCH`) or creating new ones (`POST`).
-   - **Seamless hot-refresh**: every request dynamically reads `/dev/shm/.colab_drive_token.json` and retries `401`/`429`/`5xx` with exponential backoff.
+3. Use `colab_drive` from Python or shell (`python -m colab_drive ...`):
+   - **Python API**: `about()`, `ls()`, `exists()`, `mkdir()`, `read_bytes()`, `delete(permanent=False, missing_ok=False)`, `download(verify_md5=False)`, `download_dir(recursive=False, verify_md5=False)`, `upload()`, `upload_dir(recursive=True, skip_existing=False, verify_md5=False)`.
+   - **CLI subcommands**: `about`, `ls`, `exists`, `mkdir`, `cat`, `rm`, `download`, `download-dir`, `upload`, `upload-dir`.
+   - **Reliability**: thread-local `requests.Session()` connection pooling, `max_mb_s=25.0` gentle default throttling, `.part` atomic downloads with `Content-Length` + size verification, `md5Checksum` + `modifiedTime` metadata (`orderBy="modifiedTime desc"`), per-path `mkdir` locking, 16 MiB resumable uploads with `308 Range` / `bytes */<size>` offset reconciliation, and extended `401`/`429`/`5xx` jittered exponential backoff covering daemon busy retries.
 
 </details>
 
@@ -181,9 +227,12 @@ MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Goo
 | `COLAB_MCP_CONFIG_DIR` | Override config/state directory (default: `$XDG_CONFIG_HOME/colab-headless-mcp` or `~/.config/colab-headless-mcp`) |
 | `COLAB_MCP_URL` | Override upstream Colab MCP endpoint (default: `https://colaboratory.googleapis.com/mcp`) |
 | `COLAB_PROJECT` | Override GCP quota project header (`X-Goog-User-Project`) |
-| `COLAB_ACCESS_TOKEN` | Provide a pre-minted Colab OAuth access token directly (skips local OAuth file) |
+| `COLAB_ACCESS_TOKEN` | Provide a pre-minted Colab OAuth access token directly (skips local OAuth file; not suitable for overnight daemon runs) |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Override fallback `gcloud` ADC credentials path |
 | `COLAB_MCP_SECRET_MAP` | Comma-separated `ENV_NAME=/path/to/0600_file` allowlist for `inject_secret` |
 | `COLAB_MCP_ALLOWED_ENV` | Comma-separated local env var names allowlisted for `inject_secret` |
+| `COLAB_MCP_REQUIRE_SLOT` | Set to `1` / `true` to require explicit `slot` (or `runtime`) on mutating/single-slot calls when sharing one state dir across projects |
+| `COLAB_MCP_DAEMON_MODE` | `daemon` (default: detached cross-session daemon) or `inprocess` (process-local threads) |
 
 </details>
 
@@ -194,6 +243,8 @@ MCP Client ──stdio──► colab-headless-mcp ──OAuth PKCE──► Goo
 colab-headless-mcp auth --client-secret ~/Downloads/client_secret.json --project <PROJECT_ID>
 colab-headless-mcp auth-drive
 colab-headless-mcp status
+colab-headless-mcp daemon status
+colab-headless-mcp daemon stop
 colab-headless-mcp ensure --slot gpu --spec gpu_h100,gpu_a100_highmem --wait-timeout 300 --keepalive 120 --auto-delete-on-expire
 colab-headless-mcp ensure --slot gpu --rename-to train --swap
 colab-headless-mcp connect-drive --slot gpu --auto-refresh 45
@@ -203,6 +254,7 @@ colab-headless-mcp job watch --slot gpu --job-id <JOB_ID> --delete-runtime-on on
 colab-headless-mcp job status --slot gpu --job-id <JOB_ID>
 colab-headless-mcp job list --all-slots --tail-lines 3
 colab-headless-mcp upload --slot gpu --local ./src --remote /tmp/src --pack
+colab-headless-mcp download --slot gpu --remote /tmp/artifacts --local ./artifacts --pack
 colab-headless-mcp download --slot gpu --remote /tmp/artifacts --local ./artifacts --recursive --concurrency 4
 colab-headless-mcp inspect kernel --slot gpu
 colab-headless-mcp inspect interrupt --slot gpu
@@ -216,7 +268,7 @@ colab-headless-mcp delete --slot gpu
 
 ## Security & Development
 
-- **Security**: OAuth `refresh_token`, `client_secret`, and allowlisted secrets remain strictly local (`0600`), remote Drive staging writes only short-lived 1-hour `access_token` JSON to RAM-only `/dev/shm`, remote tar extraction and path handling block traversal/symlink escapes, and runtime JWTs/tokens are automatically scrubbed. See [SECURITY.md](SECURITY.md) for the full threat model and [CHANGELOG.md](CHANGELOG.md) for release notes.
+- **Security**: OAuth `refresh_token`, `client_secret`, and allowlisted secrets remain strictly local (`0600` files in a `0700` dir on POSIX), remote Drive staging writes only short-lived 1-hour `access_token` JSON to RAM-only `/dev/shm`, default directory upload excludes block `.env*`, `client_secret*.json`, `colab_oauth.json`, `drive_token.json`, `*.pem`, `*.key`, `target/`, `build/`, and `dist/`, tar pack/unpack blocks traversal/symlink escapes, and MCP + CLI outputs/errors/results are automatically scrubbed. See [SECURITY.md](SECURITY.md) for the full threat model and [CHANGELOG.md](CHANGELOG.md) for release notes.
 - **Development** (see [CONTRIBUTING.md](CONTRIBUTING.md)):
 
 ```bash
@@ -227,6 +279,8 @@ uv run --group dev pytest --cov=colab_headless_mcp -q
 uv build
 ```
 
-## License
+## Disclaimer & License
 
-[MIT](LICENSE)
+Unofficial community project — not affiliated with, endorsed by, or supported by Google. Users are responsible for complying with Google Colab's Terms of Service and monitoring their own compute-unit usage and billing.
+
+Released under the [MIT License](LICENSE).

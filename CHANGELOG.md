@@ -2,6 +2,26 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Cross-session persistent lifecycle daemon (`daemon.py`, `colab-headless-mcp daemon [run|status|stop]`)**: keepalive, Drive token auto-refresh, and job-exit auto-delete policies now persist inside `colab_runtime_state.json` (visible across every MCP session and CLI call) and execute inside an on-demand detached single-instance daemon guarded by cross-platform OS advisory locks (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows). Survives MCP reconnects, IDE restarts, and one-shot CLI exits, and auto-exits once no active policies remain.
+- **Production-grade `colab_drive` sync APIs (`remote_drive.py`)**: added thread-local `requests.Session()` connection pooling, `read_bytes()` / CLI `cat`, `delete(permanent=False, missing_ok=False)` / CLI `rm`, `upload_dir()` / CLI `upload-dir`, recursive `download_dir(..., recursive=True, verify_md5=True)`, `md5Checksum` + `modifiedTime` metadata (`orderBy="modifiedTime desc"`), per-path `mkdir` locking, jittered backoff with extended `401` retry window covering daemon `busy_retry_s`, and resumable upload `308 Range` / `bytes */<size>` offset reconciliation.
+- **Symmetric `download(pack=true)` (`--pack`)**: packs remote directories into `.tar.gz` on Colab, downloads with `Content-Length` integrity checking, cleans up the temporary remote archive via REST `DELETE`, and unpacks safely locally with symlink/hardlink/FIFO/traversal guards.
+- **Multi-project safety (`COLAB_MCP_REQUIRE_SLOT=1`)**: optionally requires explicit `slot` (or `runtime`) on mutating and single-slot operations to prevent accidentally touching the shared `default_slot`.
+- **MCP progress & cancellation (`server.py`)**: emits `notifications/progress` when `_meta.progressToken` is supplied during `ensure_runtime` polling and transfers, and handles `notifications/cancelled` to interrupt polling/transfers cleanly.
+
+### Fixed
+- **Idempotent `delete_runtime` & retry-backed auto-delete (`client.py`, `lifecycle.py`, `daemon.py`)**: retries `delete_runtime` on transient `429`/`5xx`/timeout errors and treats `404`/`NOT_FOUND` as already deleted. Auto-delete no longer swallows exceptions — failures retry with backoff, record redacted `last_error`, and persist `pending_delete` across daemon ticks until deletion succeeds.
+- **Race-free `job` runner & `kill` (`jobs.py`, `tools.py`)**: captures startup failures (`runner.err` + `startup_error` in `meta.json`) instead of swallowing to `DEVNULL` or returning `ok: true, status: "starting"`; guards active `job_id` against duplicate overwrite; tracks `post_pid`/`post_pgid` so stuck `post_command` hooks can be killed; routes `SIGTERM` to `runner_pid` without external `meta.json` overwrite races (graceful `SIGTERM` exits report `killed` and skip `post_command`); wraps all `meta` mutations under `meta_lock`.
+- **Session sync, Jupyter REST `401` recovery & integrity (`tools.py`, `jupyter.py`)**: `new_session=True` updates active keepalive and Drive refresher sessions; `upload*`, `download*`, `interrupt_kernel`, `restart_kernel`, and `delete_remote_file` auto-refresh expired proxy JWTs on `401`/`403` via thread-safe `_ConnBox`; `_download_file_with_conn` rejects truncated `Content-Length` mismatches and retries.
+- **Fast `os.walk` pruning & safer default upload excludes (`jupyter.py`)**: replaced full `rglob("*")` scan with in-place `os.walk` pruning; expanded `DEFAULT_UPLOAD_EXCLUDES` with `target`, `dist`, `build`, `*.egg-info`, `.env`, `.env.*`, `client_secret*.json`, `colab_oauth.json`, `drive_token.json`, `*.pem`, `*.key`; changed non-empty `exclude` to append by default (`use_default_excludes=false` or legacy `exclude=[]` disables defaults).
+- **Streaming `exec(command=...)`, locking & faster `status` (`tools.py`)**: `_build_command_wrapper` streams stdout/stderr live via `Popen`; `handle_exec` acquires `_slot_lock`; `handle_inject_secret` fast-fails when kernel is busy; `handle_status` runs upstream RPCs and slot kernel probes concurrently.
+
+### Security
+- Redacted `structured["result"]` in `execute_in_session`, CLI unhandled errors in `cli.py`, and all `create_session` error paths in `tools.py`.
+- Added `GOCSPX-*` and `Authorization: token ...` patterns to `redact_secrets` and created POSIX config directories with mode `0700`.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
@@ -88,3 +108,13 @@ All notable changes to `colab-headless-mcp` are documented in this file.
 
 ### Added
 - Initial open-source release of `colab-headless-mcp`: zero-dependency stdio MCP server and standalone CLI for headless Google Colab GPU/TPU/CPU runtimes, multi-slot state registry, 4 MiB chunked Jupyter file transfer, ephemeral Google Drive staging, and allowlist-only secret injection.
+
+[0.7.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/hslisten/colab-headless-mcp/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/hslisten/colab-headless-mcp/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/hslisten/colab-headless-mcp/releases/tag/v0.1.0
