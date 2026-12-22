@@ -594,3 +594,166 @@ def test_pack_directory_tar_gz_and_safe_unpack_code(tmp_path: Path):
             assert not archive_path.exists()
     finally:
         archive_path.unlink(missing_ok=True)
+
+
+def test_os_walk_prunes_artifacts_and_secret_files_and_appends_excludes(tmp_path: Path):
+    src = tmp_path / "proj"
+    (src / "target" / "release").mkdir(parents=True)
+    (src / "build").mkdir()
+    (src / "dist").mkdir()
+    (src / "src").mkdir()
+    (src / "src" / "main.py").write_text("print(1)\n", encoding="utf-8")
+    (src / "src" / "debug.log").write_text("log\n", encoding="utf-8")
+    (src / "target" / "release" / "huge.bin").write_bytes(b"0" * 16)
+    (src / "build" / "out.o").write_bytes(b"o")
+    (src / "dist" / "pkg.whl").write_bytes(b"w")
+    (src / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (src / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (src / "client_secret_123.json").write_text("{}\n", encoding="utf-8")
+    (src / "colab_oauth.json").write_text("{}\n", encoding="utf-8")
+    (src / "drive_token.json").write_text("{}\n", encoding="utf-8")
+    (src / "id.pem").write_text("pem\n", encoding="utf-8")
+    (src / "server.key").write_text("key\n", encoding="utf-8")
+
+    # Passing exclude=["*.log"] APPENDS to defaults (still excludes target/.env/secrets).
+    patterns = jupyter.resolve_upload_excludes(["*.log"])
+    files, _skipped = jupyter._collect_directory_files(src, patterns)
+    assert [rel for _, rel in files] == ["src/main.py"]
+
+    # Explicit use_default_excludes=False disables built-in exclusions.
+    no_def = jupyter.resolve_upload_excludes(["*.log"], use_default_excludes=False)
+    all_files, _ = jupyter._collect_directory_files(src, no_def)
+    rels = {rel for _, rel in all_files}
+    assert ".env" in rels
+    assert "target/release/huge.bin" in rels
+    assert "src/debug.log" not in rels
+
+
+def test_transfer_401_refresh_and_content_length_truncation_check(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jupyter.time, "sleep", lambda _s: None)
+
+    class RefreshClient:
+        def __init__(self) -> None:
+            self.ver = 1
+            self.refreshes = 0
+
+        def get_connection_info(
+            self, runtime_name: str, *, force_refresh: bool = False
+        ) -> dict[str, str]:
+            if force_refresh:
+                self.refreshes += 1
+                self.ver += 1
+            return {"url": "https://jupyter.invalid", "token": f"jwt_v{self.ver}"}
+
+    # upload_file recovers from 401 by refreshing proxy JWT.
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"hello")
+    seen_up: list[str] = []
+
+    def flaky_up(url, token, **kw):
+        seen_up.append(token)
+        if token == "jwt_v1" and kw.get("json_body", {}).get("type") == "file":
+            return 401, b"expired"
+        return 201, b"{}"
+
+    monkeypatch.setattr(jupyter, "_jupyter_request", flaky_up)
+    client = RefreshClient()
+    res = jupyter.upload_file(client, "runtimes/r1", str(src), "/tmp/f.bin")  # type: ignore[arg-type]
+    assert res["ok"] is True
+    assert client.refreshes == 1
+    assert "jwt_v2" in seen_up
+
+    # download_file rejects truncated stream (Content-Length mismatch) and retries cleanly.
+    dl_attempts = 0
+
+    class TruncResp:
+        def __init__(self, data: bytes, total: int) -> None:
+            self.status = 200
+            self.headers = {"Content-Length": str(total)}
+            self._bio = io.BytesIO(data)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> TruncResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def flaky_dl(req, timeout=600):
+        nonlocal dl_attempts
+        dl_attempts += 1
+        if dl_attempts == 1:
+            return TruncResp(b"hel", total=5)
+        return TruncResp(b"hello", total=5)
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", flaky_dl)
+    dest = tmp_path / "dl.bin"
+    dl_res = jupyter.download_file(client, "runtimes/r1", "/tmp/f.bin", str(dest))  # type: ignore[arg-type]
+    assert dl_res["bytes"] == 5
+    assert dest.read_bytes() == b"hello"
+    assert dl_attempts == 2
+
+    # delete_remote_file refreshes on 401 and ignores 404.
+    del_tokens: list[str] = []
+
+    def flaky_del(url, token, method="GET", **kw):
+        del_tokens.append(token)
+        if len(del_tokens) == 1:
+            return 401, b"stale"
+        return 404, b"missing"
+
+    monkeypatch.setattr(jupyter, "_jupyter_request", flaky_del)
+    assert jupyter.delete_remote_file(client, "runtimes/r1", "/tmp/tmp.tar.gz") is False  # type: ignore[arg-type]
+    assert del_tokens == ["jwt_v2", "jwt_v3"]
+
+
+def test_build_pack_tar_code_and_unpack_tar_gz_safe_blocks_links(tmp_path: Path):
+    import ast
+    import os
+    import subprocess
+    import sys
+    import tarfile
+
+    code = jupyter.build_pack_tar_code("/tmp/src", "/tmp/out.tar.gz")
+    ast.parse(code)
+
+    # Malicious tar with symlink must be rejected.
+    bad_tar = tmp_path / "bad.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        info = tarfile.TarInfo("evil_link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tf.addfile(info)
+    with pytest.raises(ValueError, match="Unsafe tar member"):
+        jupyter.unpack_tar_gz_safe(bad_tar, tmp_path / "out_bad")
+
+    # Path traversal tar member must be rejected.
+    trav_tar = tmp_path / "trav.tar.gz"
+    with tarfile.open(trav_tar, "w:gz") as tf:
+        info = tarfile.TarInfo("../escape.txt")
+        data = b"nope"
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="Tar path traversal blocked"):
+        jupyter.unpack_tar_gz_safe(trav_tar, tmp_path / "out_trav")
+
+    if os.name == "posix":
+        src = tmp_path / "rsrc"
+        (src / "sub").mkdir(parents=True)
+        (src / "sub" / "a.txt").write_bytes(b"packed-ok")
+        tar_out = tmp_path / "pack.tar.gz"
+        local_pack = jupyter.build_pack_tar_code(str(src), str(tar_out))
+        proc = subprocess.run(
+            [sys.executable, "-c", local_pack],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        meta = json.loads(proc.stdout.strip())
+        assert meta["files"] == 1
+        dest = tmp_path / "unpacked"
+        assert jupyter.unpack_tar_gz_safe(tar_out, dest) == 1
+        assert (dest / "sub" / "a.txt").read_bytes() == b"packed-ok"

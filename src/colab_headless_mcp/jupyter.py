@@ -13,16 +13,22 @@ import re
 import secrets
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from colab_headless_mcp.client import ColabUpstreamClient
-from colab_headless_mcp.config import CHUNK_BYTES, DOWNLOAD_CHUNK_BYTES, redact_secrets
+from colab_headless_mcp.config import (
+    CHUNK_BYTES,
+    DOWNLOAD_CHUNK_BYTES,
+    RequestCancelledError,
+    redact_secrets,
+)
 
 MAX_TAIL_BYTES = 2 * 1024 * 1024
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
@@ -36,9 +42,70 @@ DEFAULT_UPLOAD_EXCLUDES: tuple[str, ...] = (
     ".ruff_cache",
     ".mypy_cache",
     "node_modules",
+    "target",
+    "dist",
+    "build",
+    "*.egg-info",
     "*.pyc",
     ".DS_Store",
+    ".env",
+    ".env.*",
+    "client_secret*.json",
+    "colab_oauth.json",
+    "drive_token.json",
+    "*.pem",
+    "*.key",
 )
+
+
+def resolve_upload_excludes(
+    exclude: Sequence[str] | None = None,
+    *,
+    use_default_excludes: bool | None = None,
+) -> tuple[str, ...]:
+    """Resolve effective upload exclude patterns.
+
+    - `use_default_excludes=False`: use only `exclude` patterns (no defaults).
+    - `use_default_excludes=None` and `exclude=[]`: disable defaults (legacy compatibility).
+    - Otherwise: merge `DEFAULT_UPLOAD_EXCLUDES` + any extra patterns in `exclude`.
+    """
+    if use_default_excludes is False:
+        return tuple(exclude or ())
+    if use_default_excludes is None and exclude is not None and len(exclude) == 0:
+        return ()
+    merged: list[str] = list(DEFAULT_UPLOAD_EXCLUDES)
+    seen = set(merged)
+    for pattern in exclude or ():
+        if pattern and pattern not in seen:
+            seen.add(pattern)
+            merged.append(pattern)
+    return tuple(merged)
+
+
+class _ConnBox:
+    """Thread-safe holder that refreshes an expired Jupyter proxy JWT at most once per wave."""
+
+    def __init__(self, client: ColabUpstreamClient, runtime_name: str) -> None:
+        self._client = client
+        self._runtime_name = runtime_name
+        self._lock = threading.Lock()
+        self._conn = client.get_connection_info(runtime_name)
+
+    def get(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._conn)
+
+    def refresh(self, failed_token: str) -> dict[str, str]:
+        with self._lock:
+            if self._conn.get("token") != failed_token:
+                return dict(self._conn)
+            self._conn = _refresh_connection_info(self._client, self._runtime_name)
+            return dict(self._conn)
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Transfer cancelled by client")
 
 
 def normalize_remote_path(remote_path: str) -> str:
@@ -115,24 +182,40 @@ def _jupyter_request(
     raise last_exc
 
 
-def _ensure_remote_dir(conn: dict[str, str], rel_dir: str) -> None:
+def _ensure_remote_dir(
+    conn: dict[str, str],
+    rel_dir: str,
+    *,
+    conn_box: _ConnBox | None = None,
+) -> dict[str, str]:
     if not rel_dir or rel_dir == ".":
-        return
-    token = conn["token"]
+        return conn
+    cur_conn = conn
     current = ""
     for part in rel_dir.split("/"):
         if not part:
             continue
         current = f"{current}/{part}" if current else part
+        token = cur_conn["token"]
         status, body = _jupyter_request(
-            f"{conn['url']}/api/contents/{_encode_rel_path(current)}",
+            f"{cur_conn['url']}/api/contents/{_encode_rel_path(current)}",
             token,
             method="PUT",
             json_body={"type": "directory"},
         )
+        if status in (401, 403) and conn_box is not None:
+            cur_conn = conn_box.refresh(token)
+            token = cur_conn["token"]
+            status, body = _jupyter_request(
+                f"{cur_conn['url']}/api/contents/{_encode_rel_path(current)}",
+                token,
+                method="PUT",
+                json_body={"type": "directory"},
+            )
         if status not in (200, 201, 409):
             detail = redact_secrets(body.decode("utf-8", "replace")[:200], (token,))
             raise RuntimeError(f"mkdir /{current} failed ({status}): {detail}")
+    return cur_conn
 
 
 def _upload_file_with_conn(
@@ -142,12 +225,16 @@ def _upload_file_with_conn(
     *,
     chunk_bytes: int = CHUNK_BYTES,
     created_dirs: set[str] | None = None,
+    conn_box: _ConnBox | None = None,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    token = conn["token"]
+    _check_cancelled(cancel_event)
+    cur_conn = conn_box.get() if conn_box is not None else conn
     parent_dir = posixpath.dirname(rel)
     needs_dir = parent_dir and parent_dir != "."
     if needs_dir and (created_dirs is None or parent_dir not in created_dirs):
-        _ensure_remote_dir(conn, parent_dir)
+        cur_conn = _ensure_remote_dir(cur_conn, parent_dir, conn_box=conn_box)
         if created_dirs is not None:
             cur = ""
             for part in parent_dir.split("/"):
@@ -156,42 +243,78 @@ def _upload_file_with_conn(
                 cur = f"{cur}/{part}" if cur else part
                 created_dirs.add(cur)
 
-    api_url = f"{conn['url']}/api/contents/{_encode_rel_path(rel)}"
     total_size = src.stat().st_size
 
     with src.open("rb") as handle:
         if total_size <= chunk_bytes:
-            b64 = base64.b64encode(handle.read()).decode("ascii")
+            raw_bytes = handle.read()
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            token = cur_conn["token"]
+            api_url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
             status, body = _jupyter_request(
                 api_url,
                 token,
                 method="PUT",
                 json_body={"type": "file", "format": "base64", "content": b64},
             )
-            if status not in (200, 201):
-                detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
-                raise RuntimeError(f"Upload /{rel} failed ({status}): {detail}")
-        else:
-            total_chunks = (total_size + chunk_bytes - 1) // chunk_bytes
-            for chunk_index in range(total_chunks):
-                block = handle.read(chunk_bytes)
-                jupyter_chunk = -1 if chunk_index == total_chunks - 1 else chunk_index + 1
-                b64 = base64.b64encode(block).decode("ascii")
+            if status in (401, 403) and conn_box is not None:
+                cur_conn = conn_box.refresh(token)
+                token = cur_conn["token"]
+                api_url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
                 status, body = _jupyter_request(
                     api_url,
                     token,
                     method="PUT",
-                    json_body={
-                        "type": "file",
-                        "format": "base64",
-                        "chunk": jupyter_chunk,
-                        "content": b64,
-                    },
+                    json_body={"type": "file", "format": "base64", "content": b64},
                 )
+            if status not in (200, 201):
+                detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
+                raise RuntimeError(f"Upload /{rel} failed ({status}): {detail}")
+            if progress_cb is not None:
+                progress_cb(float(total_size), float(total_size), f"Uploaded /{rel}")
+        else:
+            total_chunks = (total_size + chunk_bytes - 1) // chunk_bytes
+            sent = 0
+            for chunk_index in range(total_chunks):
+                _check_cancelled(cancel_event)
+                block = handle.read(chunk_bytes)
+                jupyter_chunk = -1 if chunk_index == total_chunks - 1 else chunk_index + 1
+                b64 = base64.b64encode(block).decode("ascii")
+                payload = {
+                    "type": "file",
+                    "format": "base64",
+                    "chunk": jupyter_chunk,
+                    "content": b64,
+                }
+                token = cur_conn["token"]
+                api_url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
+                status, body = _jupyter_request(
+                    api_url,
+                    token,
+                    method="PUT",
+                    json_body=payload,
+                )
+                if status in (401, 403) and conn_box is not None:
+                    cur_conn = conn_box.refresh(token)
+                    token = cur_conn["token"]
+                    api_url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
+                    status, body = _jupyter_request(
+                        api_url,
+                        token,
+                        method="PUT",
+                        json_body=payload,
+                    )
                 if status not in (200, 201):
                     detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
                     raise RuntimeError(
                         f"Upload chunk {chunk_index + 1}/{total_chunks} failed ({status}): {detail}"
+                    )
+                sent += len(block)
+                if progress_cb is not None:
+                    progress_cb(
+                        float(sent),
+                        float(total_size),
+                        f"Uploading /{rel} ({chunk_index + 1}/{total_chunks})",
                     )
 
     return {"ok": True, "remote_path": f"/{rel}", "bytes": total_size}
@@ -204,14 +327,24 @@ def upload_file(
     remote_path: str,
     *,
     chunk_bytes: int = CHUNK_BYTES,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Upload a local file to Colab via Jupyter Contents API (4 MiB base64 chunks)."""
     src = Path(local_path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Local file not found: {src}")
     rel = normalize_remote_path(remote_path)
-    conn = client.get_connection_info(runtime_name)
-    return _upload_file_with_conn(conn, src, rel, chunk_bytes=chunk_bytes)
+    box = _ConnBox(client, runtime_name)
+    return _upload_file_with_conn(
+        box.get(),
+        src,
+        rel,
+        chunk_bytes=chunk_bytes,
+        conn_box=box,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
 
 
 def _should_exclude(rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -230,22 +363,46 @@ def _collect_directory_files(
     src_root: Path,
     exclude_patterns: tuple[str, ...],
 ) -> tuple[list[tuple[Path, str]], int]:
-    """Collect `(resolved_path, rel_posix)` pairs under `src_root`, rejecting escaping symlinks."""
+    """Walk `src_root` with in-place `os.walk` pruning and reject escaping symlinks."""
     files: list[tuple[Path, str]] = []
     skipped = 0
-    for item in sorted(src_root.rglob("*")):
-        if not item.is_file():
-            continue
-        rel_sub = item.relative_to(src_root).as_posix()
-        if exclude_patterns and _should_exclude(rel_sub, exclude_patterns):
-            skipped += 1
-            continue
-        resolved = item.resolve()
-        try:
-            resolved.relative_to(src_root)
-        except ValueError as exc:
-            raise ValueError(f"Refusing to upload symlink outside source root: {item}") from exc
-        files.append((resolved, rel_sub))
+    for root, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+        root_path = Path(root)
+        rel_root = "" if root_path == src_root else root_path.relative_to(src_root).as_posix()
+
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            rel_dir = f"{rel_root}/{dname}" if rel_root else dname
+            if exclude_patterns and _should_exclude(rel_dir, exclude_patterns):
+                skipped += 1
+                continue
+            cand_dir = root_path / dname
+            if cand_dir.is_symlink():
+                resolved_dir = cand_dir.resolve()
+                try:
+                    resolved_dir.relative_to(src_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Refusing to upload symlink outside source root: {cand_dir}"
+                    ) from exc
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            rel_sub = f"{rel_root}/{fname}" if rel_root else fname
+            if exclude_patterns and _should_exclude(rel_sub, exclude_patterns):
+                skipped += 1
+                continue
+            item = root_path / fname
+            if not item.is_file():
+                continue
+            resolved = item.resolve()
+            try:
+                resolved.relative_to(src_root)
+            except ValueError as exc:
+                raise ValueError(f"Refusing to upload symlink outside source root: {item}") from exc
+            files.append((resolved, rel_sub))
     return files, skipped
 
 
@@ -257,19 +414,22 @@ def upload_directory(
     *,
     chunk_bytes: int = CHUNK_BYTES,
     exclude: Sequence[str] | None = None,
+    use_default_excludes: bool | None = None,
     concurrency: int = 4,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Recursively upload a local directory tree to Colab via bounded concurrent Jupyter REST."""
     src_root = Path(local_path).expanduser().resolve()
     if not src_root.is_dir():
         raise FileNotFoundError(f"Local directory not found: {src_root}")
     rel_root = normalize_remote_path(remote_path)
-    exclude_patterns = DEFAULT_UPLOAD_EXCLUDES if exclude is None else tuple(exclude)
+    exclude_patterns = resolve_upload_excludes(exclude, use_default_excludes=use_default_excludes)
     file_items, files_skipped = _collect_directory_files(src_root, exclude_patterns)
-    conn = client.get_connection_info(runtime_name)
+    box = _ConnBox(client, runtime_name)
 
     # Pre-create all unique target directories sequentially to avoid concurrent mkdir races.
-    _ensure_remote_dir(conn, rel_root)
+    cur_conn = _ensure_remote_dir(box.get(), rel_root, conn_box=box)
     created_dirs: set[str] = {rel_root}
     parent_dirs: set[str] = set()
     for _, rel_sub in file_items:
@@ -277,7 +437,8 @@ def upload_directory(
         if parent and parent != "." and parent not in created_dirs:
             parent_dirs.add(parent)
     for parent in sorted(parent_dirs):
-        _ensure_remote_dir(conn, parent)
+        _check_cancelled(cancel_event)
+        cur_conn = _ensure_remote_dir(cur_conn, parent, conn_box=box)
         cur = ""
         for part in parent.split("/"):
             if not part:
@@ -286,16 +447,31 @@ def upload_directory(
             created_dirs.add(cur)
 
     workers = max(1, min(8, int(concurrency)))
+    done_lock = threading.Lock()
+    done_files = 0
+    total_files = len(file_items)
 
     def _upload_one(pair: tuple[Path, str]) -> int:
+        nonlocal done_files
+        _check_cancelled(cancel_event)
         resolved, rel_sub = pair
         res = _upload_file_with_conn(
-            conn,
+            box.get(),
             resolved,
             f"{rel_root}/{rel_sub}",
             chunk_bytes=chunk_bytes,
             created_dirs=created_dirs,
+            conn_box=box,
+            cancel_event=cancel_event,
         )
+        if progress_cb is not None:
+            with done_lock:
+                done_files += 1
+                progress_cb(
+                    float(done_files),
+                    float(total_files),
+                    f"Uploaded {rel_sub} ({done_files}/{total_files})",
+                )
         return int(res["bytes"])
 
     if workers <= 1 or len(file_items) <= 1:
@@ -318,6 +494,7 @@ def pack_directory_tar_gz(
     local_path: str,
     *,
     exclude: Sequence[str] | None = None,
+    use_default_excludes: bool | None = None,
 ) -> tuple[Path, int, int, int]:
     """Pack a filtered local directory into a temporary `.tar.gz` archive.
 
@@ -327,7 +504,7 @@ def pack_directory_tar_gz(
     src_root = Path(local_path).expanduser().resolve()
     if not src_root.is_dir():
         raise FileNotFoundError(f"Local directory not found: {src_root}")
-    exclude_patterns = DEFAULT_UPLOAD_EXCLUDES if exclude is None else tuple(exclude)
+    exclude_patterns = resolve_upload_excludes(exclude, use_default_excludes=use_default_excludes)
     file_items, files_skipped = _collect_directory_files(src_root, exclude_patterns)
 
     fd, tmp_name = tempfile.mkstemp(prefix="colab-pack-", suffix=".tar.gz")
@@ -374,6 +551,94 @@ def build_unpack_tar_code(remote_tar_path: str, remote_dest_dir: str) -> str:
     )
 
 
+def build_pack_tar_code(remote_src_path: str, remote_tar_path: str) -> str:
+    """Generate Colab kernel code to pack a remote directory/file into a `.tar.gz` archive."""
+    src_rel = normalize_remote_path(remote_src_path)
+    tar_rel = normalize_remote_path(remote_tar_path)
+    src_abs = f"/{src_rel}"
+    tar_abs = f"/{tar_rel}"
+    return (
+        "import json, os, tarfile\n"
+        f"_src = os.path.realpath({src_abs!r})\n"
+        f"_tar = {tar_abs!r}\n"
+        "if not os.path.exists(_src):\n"
+        "    raise FileNotFoundError(f'Remote path not found: {_src}')\n"
+        "_files = 0\n"
+        "_raw_bytes = 0\n"
+        "with tarfile.open(_tar, 'w:gz') as _tf:\n"
+        "    if os.path.isfile(_src):\n"
+        "        _raw_bytes = os.path.getsize(_src)\n"
+        "        _files = 1\n"
+        "        _tf.add(_src, arcname=os.path.basename(_src), recursive=False)\n"
+        "    else:\n"
+        "        for _root, _dirs, _names in os.walk(_src, topdown=True, followlinks=False):\n"
+        "            _dirs.sort()\n"
+        "            for _name in sorted(_names):\n"
+        "                _full = os.path.join(_root, _name)\n"
+        "                _resolved = os.path.realpath(_full)\n"
+        "                if _resolved != _src and not _resolved.startswith(_src + os.sep):\n"
+        "                    raise ValueError(f'Refusing symlink outside source root: {_full}')\n"
+        "                if not os.path.isfile(_resolved):\n"
+        "                    continue\n"
+        "                _arc = os.path.relpath(_full, _src).replace(os.sep, '/')\n"
+        "                _raw_bytes += os.path.getsize(_resolved)\n"
+        "                _files += 1\n"
+        "                _tf.add(_resolved, arcname=_arc, recursive=False)\n"
+        "print(json.dumps({'files': _files, 'raw_bytes': _raw_bytes, "
+        "'archive_bytes': os.path.getsize(_tar)}))\n"
+    )
+
+
+def unpack_tar_gz_safe(archive_path: Path, local_dest_dir: Path) -> int:
+    """Safely extract a `.tar.gz` archive into `local_dest_dir` blocking links and traversal."""
+    dest_root = local_dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    file_count = 0
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError(f"Unsafe tar member type: {member.name}")
+            if member.name.startswith(("/", "\\")) or ".." in Path(member.name).parts:
+                raise ValueError(f"Tar path traversal blocked: {member.name}")
+            target = (dest_root / member.name).resolve()
+            try:
+                target.relative_to(dest_root)
+            except ValueError as exc:
+                raise ValueError(f"Tar path traversal blocked: {member.name}") from exc
+            if member.isfile():
+                file_count += 1
+        tf.extractall(dest_root, members=members)
+    return file_count
+
+
+def delete_remote_file(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    remote_path: str,
+    *,
+    timeout_s: int = 30,
+) -> bool:
+    """Delete a remote file via Jupyter Contents REST API (ignores 404)."""
+    rel = normalize_remote_path(remote_path)
+    box = _ConnBox(client, runtime_name)
+    cur_conn = box.get()
+    token = cur_conn["token"]
+    url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
+    status, body = _jupyter_request(url, token, method="DELETE", timeout_s=timeout_s)
+    if status in (401, 403):
+        cur_conn = box.refresh(token)
+        token = cur_conn["token"]
+        url = f"{cur_conn['url']}/api/contents/{_encode_rel_path(rel)}"
+        status, body = _jupyter_request(url, token, method="DELETE", timeout_s=timeout_s)
+    if status == 404:
+        return False
+    if status not in (200, 204):
+        detail = redact_secrets(body.decode("utf-8", "replace")[:200], (token,))
+        raise RuntimeError(f"DELETE /{rel} failed ({status}): {detail}")
+    return True
+
+
 def _download_file_with_conn(
     conn: dict[str, str],
     rel: str,
@@ -382,18 +647,24 @@ def _download_file_with_conn(
     chunk_bytes: int = DOWNLOAD_CHUNK_BYTES,
     retries: int = 3,
     _retry_delay_s: float = 0.5,
+    conn_box: _ConnBox | None = None,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    token = conn["token"]
+    cur_conn = conn_box.get() if conn_box is not None else conn
     encoded_rel = _encode_rel_path(rel)
 
     staging = dest.with_name(f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.part")
     files_status = 0
+    refreshed_auth = False
     attempts = max(1, int(retries))
     try:
         for attempt in range(attempts):
+            _check_cancelled(cancel_event)
+            token = cur_conn["token"]
             req = urllib.request.Request(
-                f"{conn['url']}/files/{encoded_rel}",
+                f"{cur_conn['url']}/files/{encoded_rel}",
                 headers=_jupyter_headers(token),
                 method="GET",
             )
@@ -401,11 +672,29 @@ def _download_file_with_conn(
                 with urllib.request.urlopen(req, timeout=600) as resp:
                     files_status = resp.status
                     if files_status == 200:
+                        headers = getattr(resp, "headers", None) or {}
+                        raw_cl = headers.get("Content-Length") or headers.get("content-length")
+                        content_length = (
+                            int(raw_cl) if raw_cl is not None and str(raw_cl).isdigit() else None
+                        )
                         written = 0
                         with staging.open("wb") as out_handle:
                             while block := resp.read(chunk_bytes):
+                                _check_cancelled(cancel_event)
                                 out_handle.write(block)
                                 written += len(block)
+                                if progress_cb is not None and content_length is not None:
+                                    progress_cb(
+                                        float(written),
+                                        float(content_length),
+                                        f"Downloading /{rel}",
+                                    )
+                        if content_length is not None and written != content_length:
+                            staging.unlink(missing_ok=True)
+                            raise OSError(
+                                f"Short download for /{rel}: got {written} bytes, "
+                                f"Content-Length={content_length}"
+                            )
                         os.replace(staging, dest)
                         return {
                             "ok": True,
@@ -414,6 +703,10 @@ def _download_file_with_conn(
                             "bytes": written,
                             "via": "files",
                         }
+                    if files_status in (401, 403) and conn_box is not None and not refreshed_auth:
+                        refreshed_auth = True
+                        cur_conn = conn_box.refresh(token)
+                        continue
                     if files_status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
                         if _retry_delay_s > 0:
                             time.sleep(_retry_delay_s * (2**attempt))
@@ -421,11 +714,17 @@ def _download_file_with_conn(
                     break
             except urllib.error.HTTPError as exc:
                 files_status = exc.code
+                if files_status in (401, 403) and conn_box is not None and not refreshed_auth:
+                    refreshed_auth = True
+                    cur_conn = conn_box.refresh(token)
+                    continue
                 if files_status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
                     if _retry_delay_s > 0:
                         time.sleep(_retry_delay_s * (2**attempt))
                     continue
                 break
+            except RequestCancelledError:
+                raise
             except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError):
                 if attempt + 1 < attempts:
                     if _retry_delay_s > 0:
@@ -433,11 +732,21 @@ def _download_file_with_conn(
                     continue
                 raise
 
+        _check_cancelled(cancel_event)
+        token = cur_conn["token"]
         status2, raw2 = _jupyter_request(
-            f"{conn['url']}/api/contents/{encoded_rel}?content=1",
+            f"{cur_conn['url']}/api/contents/{encoded_rel}?content=1",
             token,
             timeout_s=600,
         )
+        if status2 in (401, 403) and conn_box is not None:
+            cur_conn = conn_box.refresh(token)
+            token = cur_conn["token"]
+            status2, raw2 = _jupyter_request(
+                f"{cur_conn['url']}/api/contents/{encoded_rel}?content=1",
+                token,
+                timeout_s=600,
+            )
         if status2 != 200:
             detail = redact_secrets(raw2.decode("utf-8", "replace")[:240], (token,))
             raise RuntimeError(
@@ -466,12 +775,22 @@ def download_file(
     local_path: str,
     *,
     chunk_bytes: int = DOWNLOAD_CHUNK_BYTES,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Stream-download a file from Colab atomically via staging `.part` + `os.replace`."""
     rel = normalize_remote_path(remote_path)
     dest = Path(local_path).expanduser().resolve()
-    conn = client.get_connection_info(runtime_name)
-    return _download_file_with_conn(conn, rel, dest, chunk_bytes=chunk_bytes)
+    box = _ConnBox(client, runtime_name)
+    return _download_file_with_conn(
+        box.get(),
+        rel,
+        dest,
+        chunk_bytes=chunk_bytes,
+        conn_box=box,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
 
 
 def _validate_entry_name(name: str) -> str:
@@ -488,22 +807,34 @@ def download_directory(
     *,
     chunk_bytes: int = DOWNLOAD_CHUNK_BYTES,
     concurrency: int = 4,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Recursively download a remote Colab directory via bounded concurrent Jupyter REST."""
     rel_root = normalize_remote_path(remote_path)
     dest_root = Path(local_path).expanduser().resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
-    conn = client.get_connection_info(runtime_name)
-    token = conn["token"]
+    box = _ConnBox(client, runtime_name)
 
     pending_files: list[tuple[str, Path]] = []
 
     def _walk(cur_rel: str, cur_dest: Path) -> None:
+        _check_cancelled(cancel_event)
+        cur_conn = box.get()
+        token = cur_conn["token"]
         status, body = _jupyter_request(
-            f"{conn['url']}/api/contents/{_encode_rel_path(cur_rel)}?content=1",
+            f"{cur_conn['url']}/api/contents/{_encode_rel_path(cur_rel)}?content=1",
             token,
             timeout_s=60,
         )
+        if status in (401, 403):
+            cur_conn = box.refresh(token)
+            token = cur_conn["token"]
+            status, body = _jupyter_request(
+                f"{cur_conn['url']}/api/contents/{_encode_rel_path(cur_rel)}?content=1",
+                token,
+                timeout_s=60,
+            )
         if status != 200:
             detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
             raise RuntimeError(f"List /{cur_rel} failed ({status}): {detail}")
@@ -524,10 +855,30 @@ def download_directory(
 
     _walk(rel_root, dest_root)
     workers = max(1, min(8, int(concurrency)))
+    done_lock = threading.Lock()
+    done_files = 0
+    total_files = len(pending_files)
 
     def _dl_one(pair: tuple[str, Path]) -> int:
+        nonlocal done_files
+        _check_cancelled(cancel_event)
         child_rel, child_dest = pair
-        res = _download_file_with_conn(conn, child_rel, child_dest, chunk_bytes=chunk_bytes)
+        res = _download_file_with_conn(
+            box.get(),
+            child_rel,
+            child_dest,
+            chunk_bytes=chunk_bytes,
+            conn_box=box,
+            cancel_event=cancel_event,
+        )
+        if progress_cb is not None:
+            with done_lock:
+                done_files += 1
+                progress_cb(
+                    float(done_files),
+                    float(total_files),
+                    f"Downloaded /{child_rel} ({done_files}/{total_files})",
+                )
         return int(res["bytes"])
 
     if workers <= 1 or len(pending_files) <= 1:
@@ -663,6 +1014,10 @@ def _resolve_target_kernel(
         return info, kid
     token = info["token"]
     status, body = _jupyter_request(f"{info['url']}/api/kernels", token, timeout_s=15)
+    if status in (401, 403):
+        info = _refresh_connection_info(client, runtime_name)
+        token = info["token"]
+        status, body = _jupyter_request(f"{info['url']}/api/kernels", token, timeout_s=15)
     if status != 200:
         detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
         raise RuntimeError(f"GET /api/kernels failed ({status}): {detail}")
@@ -699,6 +1054,16 @@ def interrupt_kernel(
         timeout_s=timeout_s,
         retries=2,
     )
+    if status in (401, 403):
+        info = _refresh_connection_info(client, runtime_name)
+        token = info["token"]
+        status, body = _jupyter_request(
+            f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/interrupt",
+            token,
+            method="POST",
+            timeout_s=timeout_s,
+            retries=2,
+        )
     if status not in (200, 202, 204):
         detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
         raise RuntimeError(f"POST /api/kernels/{kid}/interrupt failed ({status}): {detail}")
@@ -728,6 +1093,16 @@ def restart_kernel(
         timeout_s=timeout_s,
         retries=1,
     )
+    if status in (401, 403):
+        info = _refresh_connection_info(client, runtime_name)
+        token = info["token"]
+        status, body = _jupyter_request(
+            f"{info['url']}/api/kernels/{urllib.parse.quote(kid, safe='')}/restart",
+            token,
+            method="POST",
+            timeout_s=timeout_s,
+            retries=1,
+        )
     if status not in (200, 202, 204):
         detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
         raise RuntimeError(f"POST /api/kernels/{kid}/restart failed ({status}): {detail}")
