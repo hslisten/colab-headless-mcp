@@ -2,13 +2,16 @@
 
 All notable changes to `colab-headless-mcp` are documented in this file.
 
-## [Unreleased]
+## [0.7.1] - 2026-12-30
 
 ### Added
 - **Execute rate-limit backoff (contributed by `@SmartManoj`, #1)**: `execute_code` calls refused by Google's per-minute limit (`HTTP 429` / `RESOURCE_EXHAUSTED`) now retry with jittered exponential backoff (5–60 s) using the same `executionId` without consuming continuation windows, emitting MCP progress and honoring cancellation via `CallContext.sleep`.
 - **`job(action="start", hold_kernel=true)` / `job start --hold-kernel` (contributed by `@SmartManoj`, #1)**: runs a detached job inside a dedicated `held-*` kernel session that stays busy on Colab until the job finishes, keeping the runtime alive even if the local machine goes offline while leaving the main kernel free for `exec`, Drive refreshes, and `inspect`. Busy checks and `interrupt`/`restart` skip `held-*` kernels; idle `held-*` sessions are cleaned up best-effort on new held starts and `kill`. *Experimental for runs longer than ~90 minutes; does not bypass Colab's hard VM ceilings.*
 - **Paid-tier guard (`COLAB_MCP_REQUIRE_PAID_OK=1`, contributed by `@SmartManoj`, #1)**: opt-in guard that blocks creating a new runtime on non-free tiers until `ensure_runtime(paid_ok=true)` / `ensure --paid-ok` is explicitly passed (allows `FREE`/`NONE` tiers and fails closed if tier cannot be read).
 - **Custom MCP server instructions (`COLAB_MCP_INSTRUCTIONS_FILE`, contributed by `@SmartManoj`, #1)**: optional text file returned as `initialize.result.instructions` (truncated cleanly at 4,000 characters with a notice, and warns if unreadable).
+
+### Changed
+- **CI workflow**: upgraded `astral-sh/setup-uv` to `v10.4.2` (native Node.js 24), added `timeout-minutes: 10`, and removed duplicate `tags: ["v*"]` triggers so releases no longer launch redundant CI runs.
 
 ## [0.7.0] - 2026-12-22
 
@@ -117,6 +120,7 @@ All notable changes to `colab-headless-mcp` are documented in this file.
 ### Added
 - Initial open-source release of `colab-headless-mcp`: zero-dependency stdio MCP server and standalone CLI for headless Google Colab GPU/TPU/CPU runtimes, multi-slot state registry, 4 MiB chunked Jupyter file transfer, ephemeral Google Drive staging, and allowlist-only secret injection.
 
+[0.7.1]: https://github.com/hslisten/colab-headless-mcp/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hslisten/colab-headless-mcp/compare/v0.4.0...v0.5.0

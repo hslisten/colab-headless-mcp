@@ -93,10 +93,10 @@ Non-blocking `job(action="status")` snapshot while training runs:
 # Latest main
 uv tool install git+https://github.com/hslisten/colab-headless-mcp.git
 # Pinned release tag (recommended for reproducible setups)
-uv tool install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0
+uv tool install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.1
 # Upgrade later
 uv tool install --upgrade git+https://github.com/hslisten/colab-headless-mcp.git
-# or: pip install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0
+# or: pip install git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.1
 ```
 
 > **Upgrading from `v0.5.x`?** `v0.6.0+` removed `rclone` and replaced `bootstrap_drive` / `bootstrap-drive` with native Google OAuth 2.0 + Drive v3 REST (`colab-headless-mcp auth-drive` + `connect_drive` / `colab_drive`). Run `auth-drive` once after upgrading.
@@ -143,7 +143,7 @@ colab-headless-mcp auth-drive
 }
 ```
 
-*(Zero-install alternative: set `"command": "uvx"` and `"args": ["--from", "git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.0", "colab-headless-mcp", "serve"]`. Sharing one config directory across multiple projects? Add `"COLAB_MCP_REQUIRE_SLOT": "1"` to prevent accidental operations on the global `default_slot`.)*
+*(Zero-install alternative: set `"command": "uvx"` and `"args": ["--from", "git+https://github.com/hslisten/colab-headless-mcp.git@v0.7.1", "colab-headless-mcp", "serve"]`. Sharing one config directory across multiple projects? Add `"COLAB_MCP_REQUIRE_SLOT": "1"` to prevent accidental operations on the global `default_slot`.)*
 
 ---
 
