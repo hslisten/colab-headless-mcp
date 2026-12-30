@@ -7,6 +7,7 @@ import datetime as dt
 import os
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,13 @@ class CallContext:
 
     progress_cb: Callable[[float, float | None, str], None] | None = None
     cancel_event: threading.Event | None = None
+
+    def sleep(self, seconds: float, what: str) -> None:
+        """Sleep, raising immediately if the client cancels the call (`what` names the wait)."""
+        if self.cancel_event is None:
+            time.sleep(seconds)
+        elif self.cancel_event.wait(seconds):
+            raise RequestCancelledError(f"{what} cancelled by client")
 
 
 _CALL_CONTEXT_LOCAL = threading.local()
@@ -53,6 +61,9 @@ def bind_call_context(
 DEFAULT_ENDPOINT = "https://colaboratory.googleapis.com/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "colab-headless-mcp"
+
+# Claude Code reads only the first 4,096 characters of MCP server instructions.
+INSTRUCTIONS_MAX_CHARS = 4000
 
 CHUNK_BYTES = 4 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1 * 1024 * 1024
@@ -164,6 +175,8 @@ class Settings:
     daemon_state_file: Path | None = None
     daemon_log_file: Path | None = None
     require_slot: bool = False
+    require_paid_ok: bool = False
+    instructions_file: Path | None = None
 
     def __post_init__(self) -> None:
         if self.daemon_lock_file is None:
@@ -177,6 +190,7 @@ class Settings:
     def from_env(cls, *, config_dir: Path | None = None) -> Settings:
         base = default_config_dir() if config_dir is None else Path(config_dir).expanduser()
         endpoint = os.environ.get("COLAB_MCP_URL", "").strip() or DEFAULT_ENDPOINT
+        instructions = os.environ.get("COLAB_MCP_INSTRUCTIONS_FILE", "").strip()
         return cls(
             endpoint=endpoint,
             config_dir=base,
@@ -189,7 +203,28 @@ class Settings:
             daemon_state_file=base / "colab_daemon.json",
             daemon_log_file=base / "colab_daemon.log",
             require_slot=_parse_bool_env("COLAB_MCP_REQUIRE_SLOT", False),
+            require_paid_ok=_parse_bool_env("COLAB_MCP_REQUIRE_PAID_OK", False),
+            instructions_file=Path(instructions).expanduser() if instructions else None,
         )
+
+
+def load_instructions(path: Path | None) -> str | None:
+    """Read custom MCP server instructions; warn on unreadable files and truncate long text."""
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as exc:
+        return (
+            f"[The rules file {path} cannot be read ({type(exc).__name__}). "
+            "Ask the user before creating a runtime.]"
+        )
+    if not text:
+        return None
+    if len(text) <= INSTRUCTIONS_MAX_CHARS:
+        return text
+    note = f"\n[This is only the start of the rules. Read the whole file first: {path}]"
+    return text[: INSTRUCTIONS_MAX_CHARS - len(note)] + note
 
 
 def valid_specs_summary() -> str:

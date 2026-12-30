@@ -41,6 +41,7 @@ def build_job_start_code(
     script_args: Sequence[str] = (),
     workdir: str | None = None,
     post_command: str | None = None,
+    hold_kernel: bool = False,
 ) -> str:
     """Generate Colab kernel code that launches a Python script or shell command detached.
 
@@ -49,6 +50,10 @@ def build_job_start_code(
     `/tmp/colab-jobs/<job_id>/output.log`, collecting live GPU/RAM/disk telemetry every
     heartbeat, optionally running `post_command` before marking terminal status, and
     writing atomic metadata to `/tmp/colab-jobs/<job_id>/meta.json`.
+
+    With `hold_kernel=True` the generated code waits until the job finishes so its
+    dedicated kernel session stays busy on Colab; the job itself remains detached and
+    survives a kernel interrupt.
     """
     safe_id = validate_job_id(job_id)
     has_code = bool(source_code and source_code.strip())
@@ -438,6 +443,12 @@ def build_job_start_code(
         "        _err_text = open(_runner_err, encoding='utf-8', errors='replace').read().strip()\n"
         "    _suffix = f': {_err_text[:500]}' if _err_text else ''\n"
         "    raise RuntimeError(f'Job runner exited early (rc={_p.returncode}){_suffix}')\n"
+        f"if {hold_kernel!r}:\n"
+        "    _p.wait()\n"
+        "    try:\n"
+        "        _cur = json.load(open(_meta, 'r', encoding='utf-8'))\n"
+        "    except Exception:\n"
+        "        pass\n"
         "if isinstance(_cur, dict):\n"
         "    print(json.dumps(_cur))\n"
         "else:\n"

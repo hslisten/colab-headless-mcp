@@ -5,13 +5,21 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from colab_headless_mcp import cli, jobs, jupyter
-from colab_headless_mcp.config import SPECS, Settings
+from colab_headless_mcp import cli, jobs, jupyter, tools
+from colab_headless_mcp.config import (
+    INSTRUCTIONS_MAX_CHARS,
+    SPECS,
+    RequestCancelledError,
+    Settings,
+    bind_call_context,
+)
 from colab_headless_mcp.server import McpStdioServer
 from colab_headless_mcp.state import StateStore
 from colab_headless_mcp.tools import ColabService
@@ -1247,3 +1255,236 @@ def test_mcp_progress_notifications_and_cancellation(tmp_path: Path):
     assert call_result[0]["result"]["isError"] is True
     assert "Cancelled" in call_result[0]["result"]["content"][0]["text"]
     service.close()
+
+
+RATE_LIMIT_TEXT = (
+    "Quota exceeded for quota metric 'Execute Code requests' and limit 'Execute Code requests "
+    "per minute per user' of service 'colaboratory.googleapis.com'"
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "text"),
+    [
+        ("http_error", f"Colab MCP HTTP 429: {RATE_LIMIT_TEXT}"),
+        ("is_error", RATE_LIMIT_TEXT),
+        ("http_error", "RESOURCE_EXHAUSTED: rate limit hit"),
+    ],
+)
+def test_execute_waits_out_rate_limit_without_using_continuations(
+    tmp_path: Path, monkeypatch, mode: str, text: str
+):
+    monkeypatch.setattr(tools, "RATE_LIMIT_DELAYS_S", (0.0, 0.0))
+    service, client = _make_service(tmp_path)
+    answer = client.call_tool
+    refusals = 2
+
+    def limited(name: str, arguments: dict[str, Any] | None = None, *, timeout_s: int = 660):
+        nonlocal refusals
+        if name == "execute_code" and refusals > 0:
+            refusals -= 1
+            client.calls.append((name, dict(arguments or {})))
+            if mode == "http_error":
+                raise RuntimeError(text)
+            return {"text": text, "structured": None, "is_error": True}
+        return answer(name, arguments, timeout_s=timeout_s)
+
+    monkeypatch.setattr(client, "call_tool", limited)
+    progress: list[str] = []
+    with bind_call_context(progress_cb=lambda _done, _total, msg: progress.append(msg)):
+        res = service.execute_in_session("runtimes/r/sessions/s", "print(1)", max_continuations=1)
+
+    assert res["ok"] is True
+    assert res["continuations"] == 0
+    sent = [args for name, args in client.calls if name == "execute_code"]
+    assert len(sent) == 3
+    assert len({args["executionId"] for args in sent}) == 1
+    assert len(progress) == 2
+
+
+def test_execute_reports_rate_limit_that_does_not_end_and_honours_cancel(
+    tmp_path: Path, monkeypatch
+):
+    service, client = _make_service(tmp_path)
+
+    def refused(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError(f"Colab MCP HTTP 429: {RATE_LIMIT_TEXT}")
+
+    monkeypatch.setattr(client, "call_tool", refused)
+    monkeypatch.setattr(tools, "RATE_LIMIT_DELAYS_S", (0.0,))
+    with pytest.raises(RuntimeError, match="429"):
+        service.execute_in_session("runtimes/r/sessions/s", "print(1)")
+
+    monkeypatch.setattr(tools, "RATE_LIMIT_DELAYS_S", (60.0,))
+    cancelled = threading.Event()
+    cancelled.set()
+    with bind_call_context(cancel_event=cancelled), pytest.raises(RequestCancelledError):
+        service.execute_in_session("runtimes/r/sessions/s", "print(1)")
+
+
+def test_paid_guard_refuses_new_runtime_until_user_agrees(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("COLAB_MCP_REQUIRE_PAID_OK", "1")
+    service, client = _make_service(tmp_path)
+
+    def created() -> int:
+        return sum(1 for name, _ in client.calls if name == "create_runtime")
+
+    for create in (
+        lambda: service.handle_ensure_runtime({"slot": "a"}),
+        lambda: service.handle_exec({"slot": "a", "code": "print(1)"}),
+        lambda: service.handle_job({"action": "start", "slot": "a", "code": "print(1)"}),
+    ):
+        with pytest.raises(PermissionError, match="PRO_PLUS"):
+            create()
+    assert created() == 0
+
+    assert cli.main(["ensure", "--slot", "a", "--paid-ok"], service=service) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert service.handle_exec({"slot": "a", "code": "print(1)"})["ok"] is True
+    assert created() == 1
+
+
+def test_paid_guard_free_none_and_unreadable_tiers(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("COLAB_MCP_REQUIRE_PAID_OK", "1")
+    service, client = _make_service(tmp_path)
+    answer = client.call_tool
+    tier_resp: dict[str, Any] = {"text": "", "structured": None, "is_error": True}
+
+    def with_tier(name: str, arguments: dict[str, Any] | None = None, *, timeout_s: int = 660):
+        return (
+            tier_resp
+            if name == "get_subscription"
+            else answer(name, arguments, timeout_s=timeout_s)
+        )
+
+    monkeypatch.setattr(client, "call_tool", with_tier)
+
+    # Unreadable, empty, and unspecified tiers fail closed.
+    for bad in (
+        {"text": "", "structured": None, "is_error": True},
+        {"text": "", "structured": {"tier": ""}, "is_error": False},
+        {"text": "", "structured": {"tier": "SUBSCRIPTION_TIER_UNSPECIFIED"}, "is_error": False},
+    ):
+        tier_resp = bad
+        with pytest.raises(PermissionError):
+            service.handle_ensure_runtime({"slot": "a"})
+
+    # Free / none tiers pass without paid_ok.
+    for idx, free_tier in enumerate(("SUBSCRIPTION_TIER_FREE", "SUBSCRIPTION_TIER_NONE", "NONE")):
+        tier_resp = {"text": "", "structured": {"tier": free_tier}, "is_error": False}
+        assert service.handle_ensure_runtime({"slot": f"free-{idx}"})["ok"] is True
+
+
+class _HeldJobRuntime:
+    """Mock runtime whose hold_kernel start cell outlasts the start window."""
+
+    def __init__(self, monkeypatch, client: MockUpstreamClient) -> None:
+        self.meta: dict[str, Any] | None = None
+        self.next_meta: dict[str, Any] | None = {"status": "running", "started_at": 2.0}
+        self.cells: list[str] = []
+        self.cleanups: list[str] = []
+        self.main_kernel = "idle"
+        self._answer = client.call_tool
+        monkeypatch.setattr(client, "call_tool", self._call_tool)
+        monkeypatch.setattr(jobs, "get_job_status", self._get_job_status)
+        monkeypatch.setattr(jupyter, "list_kernels", self._list_kernels)
+        monkeypatch.setattr(jupyter, "held_kernel_ids", lambda *_a: set(self.cells))
+        monkeypatch.setattr(
+            jupyter,
+            "cleanup_idle_held_sessions",
+            lambda _c, rt: self.cleanups.append(rt) or [],
+        )
+
+    def _list_kernels(self, *_args: Any, **_kw: Any) -> list[dict[str, Any]]:
+        held = [{"id": cell, "execution_state": "busy"} for cell in self.cells]
+        return [*held, {"id": "main", "execution_state": self.main_kernel}]
+
+    def _get_job_status(self, *_args: Any, **_kw: Any) -> dict[str, Any]:
+        if self.meta is None:
+            raise FileNotFoundError("meta.json")
+        return dict(self.meta)
+
+    def _call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None, *, timeout_s: int = 660
+    ) -> dict[str, Any]:
+        if name == "execute_code" and timeout_s == tools.HOLD_START_WINDOW_S:
+            self.cells.append(str((arguments or {})["session"]))
+            self.meta = self.next_meta
+            raise TimeoutError("The read operation timed out")
+        return self._answer(name, arguments, timeout_s=timeout_s)
+
+
+def test_held_job_uses_its_own_busy_kernel_and_leaves_the_main_kernel_free(
+    tmp_path: Path, monkeypatch, capsys
+):
+    service, client = _make_service(tmp_path)
+    runtime = _HeldJobRuntime(monkeypatch, client)
+    start = ["job", "start", "--slot", "a", "--command", "sleep 9", "--hold-kernel"]
+    progress: list[str] = []
+    with bind_call_context(progress_cb=lambda _done, _total, msg: progress.append(msg)):
+        assert cli.main([*start, "--job-id", "one"], service=service) == 0
+    started = json.loads(capsys.readouterr().out)
+    assert (started["status"], started["hold_kernel"]) == ("running", True)
+    assert re.fullmatch(r"runtimes/rt-demo/sessions/held-[a-z0-9]{1,58}", started["session"])
+    assert runtime.cells == [started["session"]]
+    assert runtime.cleanups == [started["runtime"]]
+    assert any("hold_kernel" in msg for msg in progress)
+
+    assert service._probe_kernel_state(started["runtime"]) == "busy"
+    assert service._main_kernel_busy(started["runtime"]) is False
+    assert service._probe_main_kernel_state(started["runtime"]) == "idle"
+    runtime.main_kernel = "busy"
+    assert service._main_kernel_busy(started["runtime"]) is True
+    assert service._probe_main_kernel_state(started["runtime"]) == "busy"
+    runtime.main_kernel = "idle"
+    assert service.handle_job({"action": "start", "slot": "a", "code": "print(1)"})["ok"] is True
+
+    runtime.meta, runtime.next_meta = None, {"status": "running", "started_at": 3.0}
+    assert cli.main([*start, "--job-id", "two"], service=service) == 0
+    assert len(set(runtime.cells)) == 2
+
+    # Kill also triggers best-effort idle held session cleanup.
+    cleanups_before_kill = len(runtime.cleanups)
+    assert (
+        service.handle_job({"action": "kill", "slot": "a", "job_id": "one"})["runtime"]
+        == started["runtime"]
+    )
+    assert len(runtime.cleanups) == cleanups_before_kill + 1
+
+
+def test_held_job_does_not_take_old_metadata_as_its_start(tmp_path: Path, monkeypatch):
+    service, client = _make_service(tmp_path)
+    runtime = _HeldJobRuntime(monkeypatch, client)
+    runtime.meta = runtime.next_meta = {"status": "succeeded", "started_at": 1.0}
+    monkeypatch.setattr(tools, "HOLD_CONFIRM_TIMEOUT_S", 0.0)
+    args = {"action": "start", "slot": "a", "code": "print(1)", "job_id": "x", "hold_kernel": True}
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        service.handle_job(args)
+
+
+def test_own_rules_become_server_instructions(tmp_path: Path, monkeypatch):
+    rules = tmp_path / "rules.txt"
+
+    def instructions() -> str | None:
+        service, _ = _make_service(tmp_path / "cfg")
+        answer = McpStdioServer(service).handle_message({"id": 1, "method": "initialize"})
+        assert answer is not None
+        return answer["result"].get("instructions")
+
+    monkeypatch.delenv("COLAB_MCP_INSTRUCTIONS_FILE", raising=False)
+    assert instructions() is None
+
+    monkeypatch.setenv("COLAB_MCP_INSTRUCTIONS_FILE", str(rules))
+    assert "cannot be read" in str(instructions())
+
+    rules.write_text("   \n", encoding="utf-8")
+    assert instructions() is None
+
+    rules.write_text("Ask before using a paid GPU.\n", encoding="utf-8")
+    assert instructions() == "Ask before using a paid GPU."
+
+    rules.write_text("first rule\n" + "long text " * 900, encoding="utf-8")
+    cut = str(instructions())
+    assert len(cut) == INSTRUCTIONS_MAX_CHARS
+    assert cut.startswith("first rule")
+    assert f"Read the whole file first: {rules}]" in cut

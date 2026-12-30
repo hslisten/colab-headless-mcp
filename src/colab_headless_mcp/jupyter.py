@@ -33,6 +33,7 @@ from colab_headless_mcp.config import (
 MAX_TAIL_BYTES = 2 * 1024 * 1024
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
 KERNEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+HELD_SESSION_PREFIX = "held-"
 _RETRYABLE_HTTP_STATUS: frozenset[int] = frozenset({429, 502, 503, 504})
 DEFAULT_UPLOAD_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -962,6 +963,86 @@ def _jupyter_files_get(
     raise RuntimeError(f"GET /files/{encoded_rel} exhausted {attempts} attempts")
 
 
+def _get_api_list(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    path: str,
+    *,
+    timeout_s: int,
+) -> list[dict[str, Any]]:
+    """GET a Jupyter REST listing (`/api/kernels`, `/api/sessions`) with JWT refresh."""
+    conn = client.get_connection_info(runtime_name)
+    token = conn["token"]
+    status, body = _jupyter_request(f"{conn['url']}{path}", token, timeout_s=timeout_s)
+    if status in (401, 403):
+        conn = _refresh_connection_info(client, runtime_name)
+        token = conn["token"]
+        status, body = _jupyter_request(f"{conn['url']}{path}", token, timeout_s=timeout_s)
+    if status != 200:
+        detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
+        raise RuntimeError(f"GET {path} failed ({status}): {detail}")
+    raw = json.loads(body.decode("utf-8"))
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def held_kernel_ids(client: ColabUpstreamClient, runtime_name: str) -> set[str]:
+    """Return kernel IDs belonging to `hold_kernel` (`held-*`) job sessions."""
+    return {
+        str((item.get("kernel") or {}).get("id", ""))
+        for item in _get_api_list(client, runtime_name, "/api/sessions", timeout_s=5)
+        if str(item.get("name", "")).startswith(HELD_SESSION_PREFIX)
+        and str((item.get("kernel") or {}).get("id", ""))
+    }
+
+
+def cleanup_idle_held_sessions(
+    client: ColabUpstreamClient,
+    runtime_name: str,
+    *,
+    timeout_s: int = 10,
+) -> list[str]:
+    """Best-effort DELETE for idle `held-*` sessions so finished jobs don't linger in RAM."""
+    sessions = _get_api_list(client, runtime_name, "/api/sessions", timeout_s=5)
+    deleted: list[str] = []
+    conn: dict[str, str] | None = None
+    for item in sessions:
+        if not str(item.get("name", "")).startswith(HELD_SESSION_PREFIX):
+            continue
+        kernel = item.get("kernel") or {}
+        if not isinstance(kernel, dict):
+            continue
+        if str(kernel.get("execution_state", "")).lower() != "idle":
+            continue
+        sid = str(item.get("id", "")).strip()
+        if not sid:
+            continue
+        if conn is None:
+            conn = client.get_connection_info(runtime_name)
+        encoded = urllib.parse.quote(sid, safe="")
+        try:
+            status, _body = _jupyter_request(
+                f"{conn['url']}/api/sessions/{encoded}",
+                conn["token"],
+                method="DELETE",
+                timeout_s=timeout_s,
+                retries=1,
+            )
+            if status in (401, 403):
+                conn = _refresh_connection_info(client, runtime_name)
+                status, _body = _jupyter_request(
+                    f"{conn['url']}/api/sessions/{encoded}",
+                    conn["token"],
+                    method="DELETE",
+                    timeout_s=timeout_s,
+                    retries=1,
+                )
+            if status in (200, 202, 204):
+                deleted.append(sid)
+        except Exception:
+            continue
+    return deleted
+
+
 def list_kernels(
     client: ColabUpstreamClient,
     runtime_name: str,
@@ -969,23 +1050,8 @@ def list_kernels(
     timeout_s: int = 15,
 ) -> list[dict[str, Any]]:
     """Query active Jupyter kernels without blocking on Python kernel execution."""
-    conn = client.get_connection_info(runtime_name)
-    token = conn["token"]
-    status, body = _jupyter_request(f"{conn['url']}/api/kernels", token, timeout_s=timeout_s)
-    if status in (401, 403):
-        conn = _refresh_connection_info(client, runtime_name)
-        token = conn["token"]
-        status, body = _jupyter_request(f"{conn['url']}/api/kernels", token, timeout_s=timeout_s)
-    if status != 200:
-        detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
-        raise RuntimeError(f"GET /api/kernels failed ({status}): {detail}")
-    raw = json.loads(body.decode("utf-8"))
-    if not isinstance(raw, list):
-        return []
     out: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
+    for item in _get_api_list(client, runtime_name, "/api/kernels", timeout_s=timeout_s):
         out.append(
             {
                 "id": str(item.get("id", "")),
@@ -1022,7 +1088,12 @@ def _resolve_target_kernel(
         detail = redact_secrets(body.decode("utf-8", "replace")[:240], (token,))
         raise RuntimeError(f"GET /api/kernels failed ({status}): {detail}")
     raw = json.loads(body.decode("utf-8"))
-    kernels = [item for item in (raw if isinstance(raw, list) else []) if isinstance(item, dict)]
+    held = held_kernel_ids(client, runtime_name)
+    kernels = [
+        item
+        for item in (raw if isinstance(raw, list) else [])
+        if isinstance(item, dict) and str(item.get("id", "")) not in held
+    ]
     if not kernels:
         raise RuntimeError(f"No active Jupyter kernel found on {runtime_name}")
     chosen = kernels[0]

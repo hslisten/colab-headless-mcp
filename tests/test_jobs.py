@@ -356,3 +356,22 @@ def test_job_kill_terminates_stuck_post_command(tmp_path: Path, monkeypatch):
     )
     kmeta = json.loads(kproc.stdout.strip())
     assert kmeta["status"] == "killed"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Colab detached runner targets POSIX/Linux")
+def test_hold_kernel_start_code_ends_only_with_the_job(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOBS_ROOT", str(tmp_path / "colab-jobs"))
+    seen: dict[bool, dict[str, object]] = {}
+    for hold in (False, True):
+        code = jobs.build_job_start_code(
+            f"hold-{hold}", command="sleep 1.5; echo end; exit 4", hold_kernel=hold
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=20
+        )
+        seen[hold] = json.loads(proc.stdout.strip())
+    assert seen[False]["status"] == "running"
+    assert seen[True]["status"] == "failed"
+    assert seen[True]["exit_code"] == 4
+    log = tmp_path / "colab-jobs" / "hold-True" / "output.log"
+    assert log.read_text(encoding="utf-8") == "end\n"

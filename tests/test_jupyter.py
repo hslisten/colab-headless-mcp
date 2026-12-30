@@ -364,6 +364,8 @@ def test_interrupt_restart_kernel_and_read_remote_range(monkeypatch):
                     {"id": "k-busy", "execution_state": "busy"},
                 ]
             ).encode()
+        if url.endswith("/api/sessions"):
+            return 200, b"[]"
         if url.endswith("/interrupt"):
             return 204, b""
         if url.endswith("/restart"):
@@ -757,3 +759,62 @@ def test_build_pack_tar_code_and_unpack_tar_gz_safe_blocks_links(tmp_path: Path)
         dest = tmp_path / "unpacked"
         assert jupyter.unpack_tar_gz_safe(tar_out, dest) == 1
         assert (dest / "sub" / "a.txt").read_bytes() == b"packed-ok"
+
+
+def test_held_sessions_skipped_by_interrupt_restart_and_idle_cleanup(monkeypatch):
+    listings = {
+        "/api/kernels": [
+            {"id": "k-held", "execution_state": "busy"},
+            {"id": "k-main", "execution_state": "idle"},
+        ],
+        "/api/sessions": [
+            {
+                "id": "s-held-busy",
+                "name": "held-0a1b2c",
+                "kernel": {"id": "k-held", "execution_state": "busy"},
+            },
+            {
+                "id": "s-held-idle",
+                "name": "held-done12",
+                "kernel": {"id": "k-done", "execution_state": "idle"},
+            },
+            {
+                "id": "s-held-err",
+                "name": "held-err123",
+                "kernel": {"id": "k-err", "execution_state": "idle"},
+            },
+            {
+                "id": "s-main",
+                "name": "s-4711",
+                "kernel": {"id": "k-main", "execution_state": "idle"},
+            },
+        ],
+    }
+    deletes: list[str] = []
+
+    def fake_request(
+        url: str, _token: str, *, method: str = "GET", **_kw: Any
+    ) -> tuple[int, bytes]:
+        if method == "DELETE":
+            deletes.append(url)
+            if url.endswith("/s-held-err"):
+                raise RuntimeError("transient delete error")
+            return 204, b""
+        for path, listing in listings.items():
+            if url.endswith(path):
+                return 200, json.dumps(listing).encode()
+        return 200, b"{}"
+
+    monkeypatch.setattr(jupyter, "_jupyter_request", fake_request)
+    client: Any = FakeClient()
+    assert jupyter.held_kernel_ids(client, "runtimes/r1") == {"k-held", "k-done", "k-err"}
+    assert jupyter.interrupt_kernel(client, "runtimes/r1")["kernel_id"] == "k-main"
+    assert jupyter.restart_kernel(client, "runtimes/r1")["kernel_id"] == "k-main"
+    explicit = jupyter.interrupt_kernel(client, "runtimes/r1", kernel_id="k-held")
+    assert explicit["kernel_id"] == "k-held"
+
+    deleted = jupyter.cleanup_idle_held_sessions(client, "runtimes/r1")
+    assert deleted == ["s-held-idle"]
+    assert len(deletes) == 2
+    assert any(url.endswith("/api/sessions/s-held-idle") for url in deletes)
+    assert any(url.endswith("/api/sessions/s-held-err") for url in deletes)

@@ -128,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Delete runtime automatically when keepalive expires",
     )
+    p_ens.add_argument(
+        "--paid-ok",
+        action="store_true",
+        help="Confirm creating a new runtime on a paid tier (see COLAB_MCP_REQUIRE_PAID_OK)",
+    )
 
     p_exec = sub.add_parser(
         "exec", help="Execute Python code, a .py file, or a shell command inside a Colab session"
@@ -237,6 +242,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--post-command",
         default=None,
         help="Shell command run after job exit (even on failure) before terminal status",
+    )
+    p_job.add_argument(
+        "--hold-kernel",
+        action="store_true",
+        help=(
+            "Keep a dedicated kernel session busy until the job ends so no local keepalive "
+            "is needed (experimental for >90 min runs)"
+        ),
     )
     p_job.add_argument(
         "--delete-runtime-on",
@@ -385,6 +398,7 @@ def _dispatch_command(
             "wait_timeout_seconds": args.wait_timeout,
             "retry_interval_seconds": args.retry_interval,
             "auto_delete_on_expire": bool(args.auto_delete_on_expire),
+            "paid_ok": bool(args.paid_ok),
         }
         if args.rename_to:
             ens_args["rename_to"] = args.rename_to
@@ -462,6 +476,7 @@ def _dispatch_command(
             "args": list(args.script_args),
             "workdir": args.workdir,
             "post_command": args.post_command,
+            "hold_kernel": bool(args.hold_kernel),
             "delete_runtime_on_exit": bool(args.delete_runtime_on_exit),
             "keep_runtime": not bool(args.no_keep_runtime),
             "all_slots": bool(args.all_slots),

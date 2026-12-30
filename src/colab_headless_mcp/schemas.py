@@ -113,6 +113,14 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                             "to cap compute-unit spend (default: false)"
                         ),
                     },
+                    "paid_ok": {
+                        "type": "boolean",
+                        "description": (
+                            "Confirm that the user agreed to create a new runtime on a paid "
+                            "tier (only required when COLAB_MCP_REQUIRE_PAID_OK is enabled; "
+                            "default: false)"
+                        ),
+                    },
                 },
             },
             "handler": service.handle_ensure_runtime,
@@ -233,6 +241,16 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                             "COLAB_JOB_EXIT_CODE, COLAB_JOB_DIR, COLAB_JOB_LOG"
                         ),
                     },
+                    "hold_kernel": {
+                        "type": "boolean",
+                        "description": (
+                            "For action='start': run the job in a dedicated kernel session "
+                            "(`held-*`) that stays busy until the job ends so Colab sees "
+                            "activity even if the local machine goes offline (leaves the main "
+                            "kernel free). Experimental for >90 min runs and does not bypass "
+                            "Colab's hard runtime ceilings (default: false)"
+                        ),
+                    },
                     "delete_runtime_on": {
                         "type": "string",
                         "enum": list(JOB_DELETE_POLICIES),
@@ -343,7 +361,8 @@ def build_tool_registry(service: ColabService) -> dict[str, dict[str, Any]]:
                     "kernel_id": {
                         "type": "string",
                         "description": (
-                            "Optional Jupyter kernel ID for action='interrupt' or 'restart'"
+                            "Optional Jupyter kernel ID for action='interrupt' or 'restart' "
+                            "(when omitted, hold_kernel job kernels are skipped)"
                         ),
                     },
                     "slot": {"type": "string", "description": "Optional named machine slot"},

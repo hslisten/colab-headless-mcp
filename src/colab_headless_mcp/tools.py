@@ -67,6 +67,17 @@ _TRANSIENT_STREAM_MARKERS: tuple[str, ...] = (
     "eof",
 )
 
+_RATE_LIMIT_MARKERS: tuple[str, ...] = (
+    "http 429",
+    "quota exceeded for quota metric",
+    "resource_exhausted",
+)
+# Google enforces execute calls per minute per user; these waits outlast that window.
+RATE_LIMIT_DELAYS_S: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0)
+
+HOLD_START_WINDOW_S = 15
+HOLD_CONFIRM_TIMEOUT_S = 60.0
+
 _RETRYABLE_SPEC_MARKERS: tuple[str, ...] = (
     "precondition",
     "resource_exhausted",
@@ -119,6 +130,16 @@ def _extract_active_runtime_names(raw_active: Any) -> set[str] | None:
 def _is_transient_stream_error(message: str) -> bool:
     lowered = message.lower()
     return any(marker in lowered for marker in _TRANSIENT_STREAM_MARKERS)
+
+
+def _is_rate_limit_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
+
+
+def _is_free_tier(tier: str) -> bool:
+    normalized = tier.strip().upper()
+    return normalized in {"FREE", "NONE"} or normalized.endswith(("_FREE", "_NONE"))
 
 
 def _is_retryable_spec_error(message: str) -> bool:
@@ -276,6 +297,25 @@ class ColabService:
             f"{suffix} to prevent mutating the shared default_slot."
         )
 
+    def _refuse_paid_runtime(self) -> None:
+        """Raise unless the account is on the free tier (fail closed if tier cannot be read)."""
+        res = self.client.call_tool("get_subscription", {}, timeout_s=60)
+        tier = ""
+        if not res["is_error"]:
+            structured = res.get("structured")
+            tier = str(
+                structured.get("tier") or ""
+                if isinstance(structured, dict)
+                else res.get("text", "")
+            )
+            if _is_free_tier(tier):
+                return
+        raise PermissionError(
+            f"COLAB_MCP_REQUIRE_PAID_OK is enabled and this account has tier {tier or '?'}: "
+            "creating a new runtime uses compute units. Nothing was created. Ask the user "
+            "first, then call ensure_runtime with paid_ok=true (CLI: ensure --paid-ok)."
+        )
+
     def _mutate_slot_lifecycle(
         self,
         slot_key: str,
@@ -372,6 +412,24 @@ class ColabService:
             return "idle"
         return states[0]
 
+    def _main_kernel_busy(self, runtime_name: str) -> bool:
+        """True when a non-`hold_kernel` kernel is currently busy."""
+        if self._probe_kernel_state(runtime_name) != "busy":
+            return False
+        try:
+            held = jupyter.held_kernel_ids(self.client, runtime_name)
+            kernels = jupyter.list_kernels(self.client, runtime_name, timeout_s=5)
+        except Exception:
+            return True
+        return any(k["execution_state"] == "busy" and k["id"] not in held for k in kernels)
+
+    def _probe_main_kernel_state(self, runtime_name: str) -> str:
+        """Like `_probe_kernel_state`, but ignores busy `hold_kernel` sessions."""
+        state = self._probe_kernel_state(runtime_name)
+        if state == "busy" and not self._main_kernel_busy(runtime_name):
+            return "idle"
+        return state
+
     def _ping_session_noop(self, session_name: str) -> None:
         self.execute_in_session(session_name, "pass", max_continuations=1, stream_timeout_s=30)
 
@@ -413,7 +471,7 @@ class ColabService:
             force_refresh=True,
         )
         with self._slot_lock(slot_key):
-            if self._probe_kernel_state(runtime_name) == "busy":
+            if self._main_kernel_busy(runtime_name):
                 raise RuntimeError("Kernel busy during Drive token refresh")
             code = drive.build_drive_connect_code(
                 tok,
@@ -537,6 +595,7 @@ class ColabService:
         retry_interval_seconds: int = 20,
         keepalive_minutes: int | None = None,
         auto_delete_on_expire: bool = False,
+        paid_ok: bool = False,
     ) -> dict[str, Any]:
         wait_s = int(wait_timeout_seconds)
         if wait_s < 0 or wait_s > MAX_WAIT_TIMEOUT_S:
@@ -558,6 +617,7 @@ class ColabService:
                 is_alias=is_alias,
                 wait_timeout_seconds=wait_s,
                 retry_interval_seconds=retry_s,
+                paid_ok=paid_ok,
             )
             if keepalive_minutes is not None:
                 mins = int(keepalive_minutes)
@@ -626,6 +686,7 @@ class ColabService:
         is_alias: bool,
         wait_timeout_seconds: int,
         retry_interval_seconds: int,
+        paid_ok: bool,
     ) -> dict[str, Any]:
         reg = self.state.load()
         slots = reg.get("slots") or {}
@@ -694,6 +755,8 @@ class ColabService:
                 "reused_session": False,
             }
 
+        if self.settings.require_paid_ok and not paid_ok:
+            self._refuse_paid_runtime()
         candidates = self._resolve_candidate_specs(spec)
         wait_started = time.monotonic()
         wait_deadline = wait_started + float(wait_timeout_seconds)
@@ -754,11 +817,7 @@ class ColabService:
                 break
             jitter = random.uniform(0.85, 1.15)
             sleep_s = min(remaining, float(retry_interval_seconds) * jitter)
-            if ctx.cancel_event is not None:
-                if ctx.cancel_event.wait(sleep_s):
-                    raise RequestCancelledError("ensure_runtime wait polling cancelled by client")
-            else:
-                time.sleep(sleep_s)
+            ctx.sleep(sleep_s, "ensure_runtime wait polling")
 
         if not runtime_name or not chosen_spec:
             waited_note = (
@@ -812,6 +871,32 @@ class ColabService:
             result["waited_seconds"] = round(time.monotonic() - wait_started, 1)
         return result
 
+    def _call_execute_code(self, arguments: dict[str, Any], *, timeout_s: int) -> dict[str, Any]:
+        """Call `execute_code`; wait and retry on Google's per-minute rate limit.
+
+        A rate-limited call (HTTP 429 / RESOURCE_EXHAUSTED) never starts its code, so
+        retrying with the same `executionId` is safe and consumes no continuation window.
+        """
+        ctx = current_call_context()
+        waited = 0.0
+        for delay in RATE_LIMIT_DELAYS_S:
+            try:
+                res = self.client.call_tool("execute_code", arguments, timeout_s=timeout_s)
+            except RuntimeError as exc:
+                if not _is_rate_limit_error(str(exc)):
+                    raise
+            else:
+                if not (res["is_error"] and _is_rate_limit_error(res.get("text", ""))):
+                    return res
+            sleep_s = delay * random.uniform(0.9, 1.1) if delay > 0 else 0.0
+            waited += sleep_s
+            if ctx.progress_cb is not None:
+                ctx.progress_cb(
+                    waited, None, f"Execute rate limit reached; next try in {sleep_s:.1f}s"
+                )
+            ctx.sleep(sleep_s, "execute_code rate-limit wait")
+        return self.client.call_tool("execute_code", arguments, timeout_s=timeout_s)
+
     def execute_in_session(
         self,
         session_name: str,
@@ -829,11 +914,12 @@ class ColabService:
 
         for attempt in range(continuations):
             try:
-                res = self.client.call_tool(
-                    "execute_code",
+                res = self._call_execute_code(
                     {"session": session_name, "executionId": execution_id, "code": code},
                     timeout_s=stream_timeout_s,
                 )
+            except RequestCancelledError:
+                raise
             except (
                 TimeoutError,
                 OSError,
@@ -978,6 +1064,7 @@ class ColabService:
             retry_interval_seconds=retry_interval,
             keepalive_minutes=keepalive_minutes,
             auto_delete_on_expire=auto_delete,
+            paid_ok=bool(args.get("paid_ok", False)),
         )
 
     def handle_exec(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1123,7 +1210,7 @@ class ColabService:
             archive_path.unlink(missing_ok=True)
 
         with self._slot_lock(slot or runtime_name):
-            if self._probe_kernel_state(runtime_name) == "busy":
+            if self._main_kernel_busy(runtime_name):
                 raise RuntimeError(
                     f"Main Jupyter kernel on {runtime_name} is currently busy; cannot unpack "
                     "tar archive. Use pack=false for non-blocking REST directory upload."
@@ -1157,7 +1244,7 @@ class ColabService:
 
         remote_tar = f"/tmp/.colab_dlpack_{py_secrets.token_hex(6)}.tar.gz"
         with self._slot_lock(slot or runtime_name):
-            if self._probe_kernel_state(runtime_name) == "busy":
+            if self._main_kernel_busy(runtime_name):
                 raise RuntimeError(
                     f"Main Jupyter kernel on {runtime_name} is currently busy; cannot pack "
                     "directory on Colab. Use pack=false for non-blocking REST download."
@@ -1280,6 +1367,64 @@ class ColabService:
             "expected one of: kernel, ls, tail, interrupt, restart"
         )
 
+    def _start_held_job(self, runtime_name: str, job_id: str, start_code: str) -> dict[str, Any]:
+        """Start a detached job in a dedicated `held-*` kernel session that stays busy.
+
+        Because the start cell waits until the job finishes, a start window timeout is normal;
+        a new `meta.json` read via Jupyter REST confirms the launch.
+        """
+        with contextlib.suppress(Exception):
+            jupyter.cleanup_idle_held_sessions(self.client, runtime_name)
+
+        def _read_meta() -> dict[str, Any] | None:
+            try:
+                return jobs.get_job_status(self.client, runtime_name, job_id, tail_bytes=0)
+            except Exception:
+                return None
+
+        before = _read_meta() or {}
+        session_id = f"{jupyter.HELD_SESSION_PREFIX}{uuid.uuid4().hex[:12]}"
+        session_name = f"{runtime_name}/sessions/{session_id}"
+        ctx = current_call_context()
+        if ctx.progress_cb is not None:
+            ctx.progress_cb(
+                0.0,
+                float(HOLD_START_WINDOW_S),
+                f"Starting hold_kernel job {job_id!r} (up to {HOLD_START_WINDOW_S}s)...",
+            )
+        try:
+            res = self.execute_in_session(
+                session_name,
+                start_code,
+                max_continuations=1,
+                stream_timeout_s=HOLD_START_WINDOW_S,
+            )
+            return {**res, "session": session_name}
+        except RequestCancelledError:
+            raise
+        except RuntimeError as exc:
+            if not _is_transient_stream_error(f"{exc!r} {exc.__cause__!r}"):
+                raise
+        started = time.monotonic()
+        deadline = started + HOLD_CONFIRM_TIMEOUT_S
+        while True:
+            meta = _read_meta()
+            if meta is not None and meta.get("started_at") != before.get("started_at"):
+                return {"ok": True, "stdout": json.dumps(meta), "session": session_name}
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"The start of job {job_id!r} is not confirmed. It can still start: check "
+                    "job(action='status') before starting a second time."
+                )
+            if ctx.progress_cb is not None:
+                elapsed = round(time.monotonic() - started, 1)
+                ctx.progress_cb(
+                    min(elapsed, HOLD_CONFIRM_TIMEOUT_S),
+                    HOLD_CONFIRM_TIMEOUT_S,
+                    f"Waiting for hold_kernel job {job_id!r} metadata confirmation...",
+                )
+            ctx.sleep(1.0, "job start confirmation")
+
     def handle_job(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip().lower()
         if action == "start":
@@ -1305,6 +1450,7 @@ class ColabService:
             script_args = [str(x) for x in (args.get("args") or [])]
             workdir = str(args["workdir"]) if args.get("workdir") else None
             post_command = str(args["post_command"]) if args.get("post_command") else None
+            hold_kernel = bool(args.get("hold_kernel", False))
             policy_raw = args.get("delete_runtime_on")
             if policy_raw is not None and str(policy_raw).strip():
                 delete_policy = validate_delete_policy(str(policy_raw))
@@ -1323,6 +1469,7 @@ class ColabService:
                 script_args=script_args,
                 workdir=workdir,
                 post_command=post_command,
+                hold_kernel=hold_kernel,
             )
             with self._slot_lock(self._resolve_lock_key(slot_str, spec)):
                 ensured = self.ensure_runtime_and_session(
@@ -1330,14 +1477,17 @@ class ColabService:
                     new_session=False,
                     slot=slot_str,
                 )
-                if self._probe_kernel_state(ensured["runtime"]) == "busy":
+                if hold_kernel:
+                    exec_res = self._start_held_job(ensured["runtime"], job_id, start_code)
+                elif self._main_kernel_busy(ensured["runtime"]):
                     raise RuntimeError(
                         f"Main Jupyter kernel on {ensured['runtime']} is currently busy; "
                         "wait for it to finish or use a separate slot before starting a new job."
                     )
-                exec_res = self.execute_in_session(
-                    ensured["session"], start_code, max_continuations=1
-                )
+                else:
+                    exec_res = self.execute_in_session(
+                        ensured["session"], start_code, max_continuations=1
+                    )
             if not exec_res["ok"]:
                 detail = exec_res["stderr"] or exec_res["error"] or "failed to launch job"
                 raise RuntimeError(f"Failed to start detached job {job_id!r}: {detail}")
@@ -1385,8 +1535,9 @@ class ColabService:
                     "job_id": resolved_job_id,
                     "slot": ensured["slot"],
                     "runtime": ensured["runtime"],
-                    "session": ensured["session"],
+                    "session": exec_res.get("session", ensured["session"]),
                     "spec": ensured["spec"],
+                    "hold_kernel": hold_kernel,
                     "delete_runtime_on": delete_policy,
                     "delete_runtime_on_exit": delete_on_exit,
                 }
@@ -1551,7 +1702,7 @@ class ColabService:
                         if removed_flag and job_id not in canceled_watches:
                             canceled_watches.append(job_id)
             with self._slot_lock(slot_str or runtime_name):
-                if self._probe_kernel_state(runtime_name) == "busy":
+                if self._main_kernel_busy(runtime_name):
                     raise RuntimeError(
                         f"Main Jupyter kernel on {runtime_name} is currently busy; "
                         "interrupt it via inspect(action='interrupt') or wait before killing "
@@ -1563,6 +1714,8 @@ class ColabService:
             if not exec_res["ok"]:
                 detail = exec_res["stderr"] or exec_res["error"] or "failed to kill job"
                 raise RuntimeError(f"Failed to kill job {job_id!r}: {detail}")
+            with contextlib.suppress(Exception):
+                jupyter.cleanup_idle_held_sessions(self.client, runtime_name)
             parsed: dict[str, Any] = {"ok": True, "job_id": job_id}
             with contextlib.suppress(json.JSONDecodeError):
                 parsed = json.loads(exec_res["stdout"].strip())
@@ -1668,7 +1821,7 @@ class ColabService:
                 new_session=False,
                 slot=slot_str,
             )
-            if self._probe_kernel_state(ensured["runtime"]) == "busy":
+            if self._main_kernel_busy(ensured["runtime"]):
                 raise RuntimeError(
                     f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot "
                     "inject Drive token into a blocked kernel. Use `job` for long tasks "
@@ -1757,7 +1910,7 @@ class ColabService:
                         ensured["session"],
                         mins,
                         min_ttl_seconds=min_ttl_seconds,
-                        probe_kernel_state=self._probe_kernel_state,
+                        probe_kernel_state=self._probe_main_kernel_state,
                         refresh_fn=self._background_drive_refresh,
                     )
         return out
@@ -1774,7 +1927,7 @@ class ColabService:
                 new_session=False,
                 slot=slot_str,
             )
-            if self._probe_kernel_state(ensured["runtime"]) == "busy":
+            if self._main_kernel_busy(ensured["runtime"]):
                 raise RuntimeError(
                     f"Main Jupyter kernel on {ensured['runtime']} is currently busy; cannot "
                     "inject secret into a blocked kernel. Use `job` for long tasks or wait "

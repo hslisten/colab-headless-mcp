@@ -14,6 +14,7 @@ from colab_headless_mcp.config import (
     SERVER_NAME,
     RequestCancelledError,
     bind_call_context,
+    load_instructions,
     redact_secrets,
 )
 from colab_headless_mcp.tools import ColabService
@@ -54,15 +55,15 @@ class McpStdioServer:
 
         if method == "initialize":
             params = message.get("params") or {}
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                },
+            result: dict[str, Any] = {
+                "protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": SERVER_NAME, "version": __version__},
             }
+            instructions = load_instructions(self._service.settings.instructions_file)
+            if instructions:
+                result["instructions"] = instructions
+            return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
         if method == "notifications/initialized":
             return None

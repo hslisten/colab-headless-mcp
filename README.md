@@ -178,8 +178,8 @@ CLI (one-shot)          ─────────►         │
 |---|---|
 | `status` | Subscription tier, eligible specs, sanitized active runtimes (concurrently fetched), slot/lifecycle diagnostics, and daemon status |
 | `ensure_runtime` | Provision/reuse a named slot with priority fallback, `wait_timeout_seconds` polling (with MCP progress/cancel), persistent `keepalive_minutes`, or `rename_to` / `swap` |
-| `exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or streaming shell `command` with 240 s auto-continuing windows and per-slot locking |
-| `job` | Detached Python/shell jobs (`start` with duplicate guard, startup diagnostics, `post_command` & `delete_runtime_on`, `status` + telemetry, `logs`, concurrent `list` / `all_slots` + `tail_lines`, race-free `kill` with `keep_runtime=true`, `watch`) |
+| `exec` | Run inline Python (`code`), local `.py` (`path` + `args`), or streaming shell `command` with 240 s auto-continuing windows, per-slot locking, and HTTP 429/`RESOURCE_EXHAUSTED` backoff |
+| `job` | Detached Python/shell jobs (`start` with duplicate guard, startup diagnostics, optional `hold_kernel`, `post_command` & `delete_runtime_on`, `status` + telemetry, `logs`, concurrent `list` / `all_slots` + `tail_lines`, race-free `kill` with `keep_runtime=true`, `watch`) |
 | `inspect` | Non-blocking Jupyter REST inspection & rescue (`kernel`, `ls`, `tail`/`offset`, `interrupt`, `restart`) with auto proxy-JWT refresh |
 | `upload` | Chunked file upload, concurrent recursive directory upload (`os.walk` pruning + secret/artifact default excludes, `use_default_excludes`), or `.tar.gz` sync (`pack=true`) |
 | `download` | Atomic streaming download (`Content-Length` verified), concurrent recursive directory download, or remote `.tar.gz` sync (`pack=true`) |
@@ -232,7 +232,19 @@ Individual specs: `gpu_h100`, `gpu_a100_highmem`, `gpu_a100`, `gpu_g4`, `gpu_l4`
 | `COLAB_MCP_SECRET_MAP` | Comma-separated `ENV_NAME=/path/to/0600_file` allowlist for `inject_secret` |
 | `COLAB_MCP_ALLOWED_ENV` | Comma-separated local env var names allowlisted for `inject_secret` |
 | `COLAB_MCP_REQUIRE_SLOT` | Set to `1` / `true` to require explicit `slot` (or `runtime`) on mutating/single-slot calls when sharing one state dir across projects |
+| `COLAB_MCP_REQUIRE_PAID_OK` | Set to `1` / `true` to block creating a new runtime on paid tiers until `ensure_runtime(paid_ok=true)` / `ensure --paid-ok` |
+| `COLAB_MCP_INSTRUCTIONS_FILE` | Optional text file returned as MCP `initialize` server instructions (truncated at 4,000 chars for client compatibility) |
 | `COLAB_MCP_DAEMON_MODE` | `daemon` (default: detached cross-session daemon) or `inprocess` (process-local threads) |
+
+</details>
+
+<details>
+<summary><strong>Long Jobs: <code>keepalive_minutes</code> vs <code>hold_kernel</code></strong></summary>
+
+Colab reclaims idle virtual machines, and a normal detached `job` leaves the Python kernel idle:
+
+- `ensure_runtime(keepalive_minutes=...)`: the local cross-session daemon pings the idle kernel periodically. Stops if the local machine goes offline.
+- `job(action="start", hold_kernel=true)` / `--hold-kernel`: runs the job in a dedicated `held-*` kernel session that stays busy **on Colab** until the job ends, leaving the main kernel free for `exec`, Drive refreshes, and `inspect`. Busy checks and `interrupt`/`restart` skip `held-*` kernels; idle `held-*` sessions are cleaned up best-effort on new held starts and `kill`. *Experimental for runs longer than ~90 minutes; does not bypass Colab's hard VM ceilings, and `delete_runtime_on` still requires the local daemon to be online when the job finishes.*
 
 </details>
 
@@ -250,6 +262,7 @@ colab-headless-mcp ensure --slot gpu --rename-to train --swap
 colab-headless-mcp connect-drive --slot gpu --auto-refresh 45
 colab-headless-mcp exec --slot gpu --command "nvidia-smi"
 colab-headless-mcp job start --slot gpu --command "torchrun train.py" --post-command 'python -m colab_drive upload "$COLAB_JOB_LOG" runs/' --delete-runtime-on on_finish
+colab-headless-mcp job start --slot gpu --command "python train.py" --hold-kernel
 colab-headless-mcp job watch --slot gpu --job-id <JOB_ID> --delete-runtime-on on_success
 colab-headless-mcp job status --slot gpu --job-id <JOB_ID>
 colab-headless-mcp job list --all-slots --tail-lines 3

@@ -418,7 +418,7 @@ class LifecycleDaemon:
                             runtime,
                             lambda cur_lc: cur_lc.pop("drive_auto_refresh", None),
                         )
-                    elif kstate == "busy":
+                    elif kstate == "busy" and svc._main_kernel_busy(runtime):
 
                         def _defer_busy(cur_lc: dict[str, Any], _ts: float = ts) -> None:
                             cur_dr = cur_lc.get("drive_auto_refresh")
